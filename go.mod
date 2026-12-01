@@ -8,7 +8,7 @@ go 1.26.0
 toolchain go1.26.11
 
 require (
-	github.com/mattn/go-sqlite3 v1.14.52
+	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/oklog/ulid/v2 v2.1.2
 )
 
