@@ -20,14 +20,14 @@ the first server frame on every successful connection (see §5.2).
 | Transport    | WebSocket (RFC 6455). wirefan serves plain HTTP; `wss://` comes from a TLS-terminating proxy in front of it (see [`DEPLOY.md`](DEPLOY.md)). |
 | WS library   | `github.com/coder/websocket` (server side)                       |
 | Subprotocol  | None. Clients SHOULD NOT request a `Sec-WebSocket-Protocol`.     |
-| Message type | Text only. The server sends text messages; clients MUST do the same. |
+| Message type | Text only. The server sends text messages; clients MUST do the same. A binary data frame is answered with `BAD_FRAME` (§7) and is not processed; the connection stays open. |
 | Encoding     | UTF-8 JSON. One JSON object per WebSocket message.               |
 | Compression  | Not negotiated.                                                  |
 
 A single WebSocket connection is bidirectional and full-duplex; client
 and server frames share the same stream. In this document a protocol
 frame, such as a `subscribe` frame, is one JSON object sent as one
-WebSocket message; close, ping and pong frames are WebSocket control
+WebSocket text message; close, ping and pong frames are WebSocket control
 frames.
 
 ## 3. Connection establishment
@@ -296,7 +296,7 @@ publish that produced it. An absent `data` field is sent as `null`.
 | --------- | ------ | -------------------------------------------------- |
 | `code`    | string | Machine-readable code, listed in §7.               |
 | `message` | string | Human-readable text. Match on `code`, not on this. |
-| `op`      | string | Optional. `"subscribe"`, `"unsubscribe"` or `"publish"` when the error answers a client frame of that type. Every error answering such a frame carries it; `BAD_JSON` and `BAD_TYPE` do not. |
+| `op`      | string | Optional. `"subscribe"`, `"unsubscribe"` or `"publish"` when the error answers a client frame of that type. Every error answering such a frame carries it; `BAD_JSON`, `BAD_TYPE` and `BAD_FRAME` do not. |
 | `channel` | string | Optional. The channel exactly as the client sent it in that frame. Omitted when the frame had no (or an empty) channel, and when the channel is longer than 128 bytes, since such a name cannot be a real channel. `op` is still present in both cases. |
 
 `op` and `channel` let a client match an error to the request that caused
@@ -378,6 +378,7 @@ not recognize as a failure of the operation it answers (§14).
 | Code                | `op`                      | Trigger                                                  |
 | ------------------- | ------------------------- | -------------------------------------------------------- |
 | `BAD_JSON`          | none                      | Frame body is not valid UTF-8 (checked first, so invalid bytes are never relayed to other clients), or could not be unmarshaled into the incoming envelope (for example invalid JSON, a JSON array, or a known field with the wrong JSON type). |
+| `BAD_FRAME`         | none                      | Inbound WebSocket data frame was binary. The transport is text only (§2); the payload is not parsed or handled. |
 | `BAD_CHANNEL`       | subscribe, unsubscribe, publish | Channel name empty, over 128 bytes, or contains a C0 control character or DEL. |
 | `BAD_TYPE`          | none                      | `type` is missing or not one of `subscribe`, `unsubscribe`, `publish`. |
 | `AUTH_FAILED`       | subscribe                 | `private-*`/`presence-*` subscribe with missing, malformed, expired, or invalid token. |
@@ -432,7 +433,8 @@ the end of the shutdown drain also shows 1006 if no close frame reached
 it first.
 
 Bad JSON is answered with a `BAD_JSON` error frame and the connection
-stays open; the server never sends 1003 (`UnsupportedData`).
+stays open. A binary data frame is answered with `BAD_FRAME` the same
+way. The server never sends 1003 (`UnsupportedData`).
 
 ## 9. Limits
 

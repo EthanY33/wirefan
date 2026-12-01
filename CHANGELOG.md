@@ -56,6 +56,13 @@ exactly what that covers.
 
 ### Fixed
 
+- Binary WebSocket data frames are no longer treated as protocol JSON.
+  `readPump` now answers them with `{"type":"error","code":"BAD_FRAME",
+  "message":"binary frames are not supported"}` and does not call
+  `handle`, so a binary payload that happens to be valid JSON (for example
+  a subscribe) creates no subscription. The connection stays open, matching
+  `docs/PROTOCOL.md` §2 and §7. Conformance fix for the text-only
+  transport rule.
 - Subscribers that were reading normally were closed with `1008` when a
   burst of publishes outran their send queue, or when they took a while to
   answer a keepalive ping. The server now keeps draining a connection's send
