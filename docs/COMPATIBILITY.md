@@ -21,7 +21,10 @@ Specified in [`PROTOCOL.md`](PROTOCOL.md).
 - The `/v1/connect` endpoint and the `connected.version` value `"v1"`.
 - Frame types and their fields: `connected`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed`, `publish`, `event`, `error`.
-- Error `code` values and WebSocket close codes.
+- Error `code` values and WebSocket close codes. New codes such as
+  `BAD_FRAME` (binary inbound frames refused per `PROTOCOL.md` §2) are
+  additive in minor releases; clients already treat an unknown code as a
+  failure of the operation it answers.
 - Channel naming rules, including the `private-`, `presence-` and `_`
   prefixes.
 - The keys of `_wirefan-stats` event payloads.

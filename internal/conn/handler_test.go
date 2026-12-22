@@ -805,6 +805,33 @@ func wantError(t *testing.T, got map[string]any, code, op, channel string) {
 	}
 }
 
+// TestBinaryFrameRejectedWithBADFrame is the PROTOCOL.md §2 conformance
+// fix: a binary data frame, even one whose payload is a valid subscribe,
+// must get BAD_FRAME with no op or channel, must not create a subscription,
+// and must leave the connection open for later text frames.
+func TestBinaryFrameRejectedWithBADFrame(t *testing.T) {
+	c, _ := newTestConn(t, "test-signing-secret")
+	frame := []byte(`{"type":"subscribe","channel":"public-bin"}`)
+	if err := c.Write(context.Background(), websocket.MessageBinary, frame); err != nil {
+		t.Fatal(err)
+	}
+	got := readJSON(t, c)
+	wantError(t, got, "BAD_FRAME", "", "")
+	if got["message"] != "binary frames are not supported" {
+		t.Fatalf("BAD_FRAME message: got %+v", got)
+	}
+
+	// No subscription was created: a publish to that channel must fail.
+	sendJSON(t, c, map[string]any{"type": "publish", "channel": "public-bin", "data": 1})
+	wantError(t, readJSON(t, c), "NOT_SUBSCRIBED", "publish", "public-bin")
+
+	// Text frames still work on the same connection.
+	sendJSON(t, c, map[string]any{"type": "subscribe", "channel": "public-bin"})
+	if got := readJSON(t, c); got["type"] != "subscribed" || got["channel"] != "public-bin" {
+		t.Fatalf("text subscribe after BAD_FRAME: got %+v", got)
+	}
+}
+
 // TestErrorFramesCarryOpAndChannel covers the error-frame contract: errors
 // answering a subscribe, unsubscribe or publish frame echo "op" and the
 // channel exactly as sent; BAD_JSON and BAD_TYPE carry neither.

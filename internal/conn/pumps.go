@@ -75,12 +75,18 @@ func (c *Conn) writePump(ctx context.Context) error {
 // tearing the socket down once both pumps are done. (A canceled ctx has
 // already made coder/websocket close the socket under the in-flight Read,
 // so the GoingAway Close that used to live here never reached the peer.)
+// Binary frames are refused with BAD_FRAME and never reach handle: the
+// transport is text-only (docs/PROTOCOL.md §2).
 func (c *Conn) readPump(ctx context.Context) error {
 	c.ws.SetReadLimit(64 * 1024)
 	for {
-		_, raw, err := c.ws.Read(ctx)
+		typ, raw, err := c.ws.Read(ctx)
 		if err != nil {
 			return err
+		}
+		if typ == websocket.MessageBinary {
+			c.sendError("BAD_FRAME", "binary frames are not supported")
+			continue
 		}
 		c.handle(ctx, raw)
 	}

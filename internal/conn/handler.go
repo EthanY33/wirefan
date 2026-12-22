@@ -308,8 +308,8 @@ func (c *Conn) sendAck(typ, channel string) {
 // when the error answers a subscribe, unsubscribe or publish frame: Op is
 // that frame's type and Channel the channel exactly as the client sent it,
 // so a client can match the error to the request that caused it. Both are
-// omitted for BAD_JSON and BAD_TYPE, and Channel is omitted when the frame
-// had none or its channel is longer than maxChannelNameLen (see
+// omitted for BAD_JSON, BAD_TYPE and BAD_FRAME, and Channel is omitted when
+// the frame had none or its channel is longer than maxChannelNameLen (see
 // sendOpError). Clients ignore unknown fields, so this is additive within v1.
 type errorFrame struct {
 	Type    string `json:"type"`
@@ -320,7 +320,7 @@ type errorFrame struct {
 }
 
 // sendError sends an error that answers no particular request (BAD_JSON,
-// BAD_TYPE).
+// BAD_TYPE, BAD_FRAME).
 func (c *Conn) sendError(code, message string) {
 	c.sendErrorFrame(errorFrame{Type: "error", Code: code, Message: message})
 }
