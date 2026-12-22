@@ -8,11 +8,11 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/mattn/go-sqlite3 v1.14.52
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/oklog/ulid/v2 v2.1.2
 )
 
-require github.com/coder/websocket v1.8.15
+require github.com/coder/websocket v1.8.17
 
 require (
 	github.com/prometheus/client_golang v1.25.0
