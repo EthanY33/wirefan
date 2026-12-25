@@ -654,7 +654,8 @@ cd /var/lib/wirefan
 mkdir -p /root/wirefan-migrated-db
 for f in wirefan.db wirefan.db-wal wirefan.db-shm; do
     [ ! -f "$f" ] || cp -p "$f" /root/wirefan-migrated-db/
-    if [ -f "$f.prev" ]; then cp -p "$f.prev" "$f"; else rm -f "$f"; fi
+    rm -rf "$f"    # first, because cp would follow a link or copy into a directory left there
+    [ ! -f "$f.prev" ] || cp -p "$f.prev" "$f"
 done
 install -m 0755 /usr/local/bin/wirefan.prev /usr/local/bin/wirefan
 systemctl start wirefan
