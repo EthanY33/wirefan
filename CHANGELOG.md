@@ -80,6 +80,13 @@ exactly what that covers.
   `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
   value 0, so `rate()` and `increase()` no longer miss the first refusal or
   drop.
+- `wirefan tail --key ID CHANNEL` prints every event on a channel, one JSON
+  object per line. Control characters in it are escaped, so that a message
+  cannot give commands to your terminal. `wirefan publish --key ID CHANNEL JSON`
+  sends a message and waits until the server sends it back, so its exit status
+  tells a script whether the message went through. `--url` names the server
+  (default `ws://127.0.0.1:8080`). On `private-` and `presence-` channels both
+  need the secret of the key in the new variable `WIREFAN_KEY_SECRET`.
 - `wirefan keys create --name NAME`, `wirefan keys list` and
   `wirefan keys revoke ID` manage API keys on a running server, so the admin
   API no longer needs a `curl` request written by hand. They find the admin

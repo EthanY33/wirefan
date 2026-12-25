@@ -201,17 +201,10 @@ func (c *adminClient) call(ctx context.Context, method, path string, body []byte
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
 	// A Transport of its own uses no proxy. The default one would send the
 	// token to $HTTP_PROXY when addr is not a loopback address.
-	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{}}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	answer, err := io.ReadAll(resp.Body)
+	client := &http.Client{Timeout: replyWait, Transport: &http.Transport{}}
+	resp, answer, err := call(client, req, token)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +212,7 @@ func (c *adminClient) call(ctx context.Context, method, path string, body []byte
 		return nil, fmt.Errorf("%s: the server does not accept the admin token from %s; it uses the WIREFAN_ADMIN_TOKEN it was started with, or else admin.token in its state directory", resp.Status, source)
 	}
 	if resp.StatusCode != want {
-		return nil, fmt.Errorf("%s %s: %s: %s", method, req.URL, resp.Status, bytes.TrimSpace(answer))
+		return nil, refused(resp, answer)
 	}
 	return answer, nil
 }

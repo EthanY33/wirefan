@@ -71,8 +71,10 @@ type appConfig struct {
 // commandHelp follows the server's flags in what --help prints.
 const commandHelp = `
 Commands, each with its own --help:
-  wirefan db    back up or check the key database
-  wirefan keys  create, list or revoke API keys
+  wirefan db       back up or check the key database
+  wirefan keys     create, list or revoke API keys
+  wirefan tail     print what is published to a channel
+  wirefan publish  publish a message to a channel
 `
 
 func main() {
@@ -91,6 +93,12 @@ func main() {
 		case "keys":
 			signal.Ignore(syscall.SIGPIPE)
 			os.Exit(keysCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		case "tail":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(tailCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		case "publish":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(publishCommand(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 		}
 	}
 	cfg, err := parseFlags(os.Args[1:])

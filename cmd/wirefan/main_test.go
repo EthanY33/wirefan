@@ -292,14 +292,10 @@ func TestParseKeyIPLimit(t *testing.T) {
 func serveFlags(t *testing.T, flags ...string) func() *websocket.Conn {
 	t.Helper()
 	public, admin := startServer(t, flags...)
-	got := runKeysCommand("create", "--admin-addr", admin, "--name", "t", "--json")
-	var key struct{ ID string }
-	if err := json.Unmarshal([]byte(got.stdout), &key); err != nil {
-		t.Fatalf("mint key: %+v (%v)", got, err)
-	}
+	id, _ := newKey(t, admin)
 	return func() *websocket.Conn {
 		t.Helper()
-		c, err := connect(context.Background(), public, key.ID)
+		c, err := connect(context.Background(), public, id)
 		if err != nil {
 			t.Fatalf("connect: %v", err)
 		}

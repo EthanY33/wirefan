@@ -336,6 +336,27 @@ func TestKeysAnswers(t *testing.T) {
 	}
 }
 
+// TestKeysNoAnswer: a server that accepts the connection and never answers is
+// an error once replyWait is over.
+func TestKeysNoAnswer(t *testing.T) {
+	t.Setenv("WIREFAN_ADMIN_TOKEN", "token")
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = silent.Close() }()
+	defer func(d time.Duration) { replyWait = d }(replyWait)
+	replyWait = 100 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskWait)
+	defer cancel()
+	var stderr bytes.Buffer
+	exit := keysCommand(ctx, []string{"list", "--admin-addr", silent.Addr().String()}, io.Discard, &stderr)
+	if exit != 1 || ctx.Err() != nil {
+		t.Errorf("list: exit %d (%v), stderr %q, want it to give up by itself with exit 1", exit, ctx.Err(), stderr.String())
+	}
+}
+
 // TestKeysFromMain runs the program itself. It also proves that the admin token
 // never goes to a proxy. Go skips the proxy for a loopback address anyway, so
 // this uses 0.0.0.0, which reaches the same listener but is not one.

@@ -381,6 +381,31 @@ End-to-end pub/sub check from your laptop:
 2. In each tab: connect, then subscribe to the demo channel.
 3. Publish in tab A; tab B receives it.
 
+Or from a shell, on any machine that has a wirefan binary:
+
+```bash
+wirefan publish --url wss://wirefan.example.com --key <key-id> demo '{"hello":"world"}'
+# expect: {"channel":"demo","data":{"hello":"world"},"id":"01...","type":"event"}
+```
+
+The command subscribes to the channel, publishes, and waits until the server
+sends the message back to it. Exit status 0 means that it did. Otherwise the
+command says why and exits with 1.
+
+`wirefan tail` with the same `--url`, `--key` and channel prints every event
+on the channel, one per line, until Ctrl-C.
+
+For a `private-` or `presence-` channel, both commands also need the secret of
+the key, in a variable, so that it does not show up in the process list. This
+keeps it out of the shell history too:
+
+```bash
+read -rs WIREFAN_KEY_SECRET   # paste the secret, then press Enter
+export WIREFAN_KEY_SECRET
+```
+
+Releases up to v1.0.2 have neither command.
+
 The wire protocol for real clients is in `docs/PROTOCOL.md`.
 
 ---
@@ -897,10 +922,11 @@ drop messages instead. Set it like the flags above, for example
 | `drop-oldest` | The message that has waited longest is dropped, so the client stays close to the present. |
 | `drop-newest` | The new message is dropped. |
 
-**With a drop policy no client is told that it missed something**, and the
-policy applies to every channel of the server. Use one only if the latest
-value is all that matters everywhere, as on a live dashboard. The only
-trace is `wirefan_messages_dropped_total` (section 9).
+**With a drop policy no client is told that it missed something**, not even
+`wirefan tail` (step 6), and the policy applies to every channel of the
+server. Use one only if the latest value is all that matters everywhere, as
+on a live dashboard. The only trace is `wirefan_messages_dropped_total`
+(section 9).
 
 A drop policy helps clients that are slow, not clients that are stuck. One
 that takes nothing for 10 seconds, or does not answer a ping within 10
