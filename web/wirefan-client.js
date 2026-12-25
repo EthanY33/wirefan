@@ -245,13 +245,17 @@ export class WirefanClient {
          * network returns.
          */
         _WirefanClient_onNetworkEvent.set(this, (ev) => {
-            if (__classPrivateFieldGet(this, _WirefanClient_reconnectTimer, "f") === null)
-                return; // connected, or dialing already
             if (ev.type === "pageshow" && !ev.persisted)
                 return;
             // Without a document, as in a worker, there is nothing to hide.
             if (ev.type === "visibilitychange" && globalThis.document?.visibilityState === "hidden")
                 return;
+            if (__classPrivateFieldGet(this, _WirefanClient_reconnectTimer, "f") === null) {
+                // Connected, or dialing already. If that dial fails, the backoff and the
+                // count start from the beginning.
+                __classPrivateFieldSet(this, _WirefanClient_attempt, 0, "f");
+                return;
+            }
             __classPrivateFieldSet(this, _WirefanClient_attempt, 1, "f");
             const now = performance.now();
             const delayMs = Math.max(__classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_backoffDelay).call(this, __classPrivateFieldGet(this, _WirefanClient_attempt, "f")), Math.ceil(__classPrivateFieldGet(this, _WirefanClient_dialedAt, "f") + MIN_REDIAL_MS - now));

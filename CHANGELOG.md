@@ -234,7 +234,8 @@ exactly what that covers.
   becomes visible again or the page returns from the back/forward cache.
   Before, it always waited for its next retry, up to 19 s away. The attempts
   are then counted from 1 again, also toward `maxAttempts`, and
-  `reconnecting` fires again with the shorter delay. The new option
+  `reconnecting` fires again with the shorter delay. If it happens during a
+  dial, the count starts over once that dial has failed. The new option
   `eventTarget` names the object to listen on, or turns this off with `false`.
 
 ### Fixed
