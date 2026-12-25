@@ -296,6 +296,11 @@ the installed binary and saves the old unit as `wirefan.service.bak`. Changes
 you made to the unit itself, such as added flags (step 10) or another
 `--admin-addr` (step 9), have to be made again.
 
+The run also replaces `/etc/caddy/Caddyfile` and saves the old one as
+`Caddyfile.bak`. If you changed it, for example for Appendix C, make those
+changes in the new file again and run `sudo systemctl reload caddy`. wirefan
+and Caddy both restart, which disconnects every client.
+
 The filter makes any other system call fail with `operation not permitted`.
 If that error turns up in the log, turn the filter off with
 `sudo systemctl edit wirefan`, and please open an issue:
