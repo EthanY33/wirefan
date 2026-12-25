@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +23,7 @@ import (
 	"github.com/EthanY33/wirefan/internal/auth"
 	"github.com/EthanY33/wirefan/internal/fanout"
 	"github.com/EthanY33/wirefan/internal/hub"
+	"github.com/EthanY33/wirefan/internal/metrics"
 	"github.com/EthanY33/wirefan/internal/ratelimit"
 	"github.com/EthanY33/wirefan/internal/registry"
 	"github.com/coder/websocket"
@@ -501,6 +504,170 @@ func TestSlowConsumerDisconnects(t *testing.T) {
 	}
 }
 
+// dialPipe connects a client to a Run with the deps d over a pipe in memory. A
+// pipe has no buffer, so the server can write no more than the client reads: a
+// client that stops reading stops the server at once, and on every machine at
+// the same byte.
+func dialPipe(t *testing.T, d Deps) *websocket.Conn {
+	t.Helper()
+	accept := roundTripper(func(r *http.Request) (*http.Response, error) {
+		client, server := net.Pipe()
+		w := pipeResponse{httptest.NewRecorder(), server}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return nil, err
+		}
+		go func() { _ = Run(context.Background(), c, "01HTEST", "test-key", d) }()
+		resp := w.Result()
+		resp.Body = client
+		return resp, nil
+	})
+	c, _, err := websocket.Dial(context.Background(), "ws://pipe", &websocket.DialOptions{HTTPClient: &http.Client{Transport: accept}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.CloseNow() })
+	return c
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestDropPoliciesKeepSlowReaderConnected is TestSlowConsumerDisconnects under
+// the two policies that drop messages instead. A subscriber stops reading in the
+// middle of the first of 90 events and goes on after the last. It must still be
+// connected, get the 64 events its queue had room for, in order, and then new
+// ones, and the counter must have gone up by exactly what it missed.
+func TestDropPoliciesKeepSlowReaderConnected(t *testing.T) {
+	const events = 90
+	for _, tc := range []struct {
+		policy Policy
+		reason string
+		queued int // the first of the 64 events that were kept for it
+	}{
+		{PolicyDropOldest{}, "drop_oldest", events - sendUnmeteredFrames + 1},
+		{PolicyDropNewest{}, "drop_newest", 2},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			waitNoConns(t) // one of an earlier test could still count a drop
+			// However slow the machine is, only the policy may act here.
+			setWriteDeadline(t, time.Hour)
+			setKeepalive(t, time.Hour, time.Hour)
+			rl := ratelimit.New(100, 200, time.Hour)
+			t.Cleanup(rl.Close)
+			deps := Deps{
+				Registry:      registry.NewSyncMap(),
+				SigningSecret: "test-signing-secret",
+				Fanout:        fanout.NewPerConn(),
+				RateLimit:     rl,
+				Policy:        tc.policy,
+				Hub:           hub.New(),
+			}
+			sub, pub := ready(t, dialPipe(t, deps)), ready(t, dialPipe(t, deps))
+			join(t, sub, "public-x")
+			join(t, pub, "public-x")
+
+			// publish returns once the publisher has read its own copy of event n.
+			padding := strings.Repeat("x", 50_000)
+			publish := func(n int) {
+				t.Helper()
+				sendJSON(t, pub, map[string]any{"type": "publish", "channel": "public-x", "data": map[string]any{"n": n, "padding": padding}})
+				if got := readJSON(t, pub); got["type"] != "event" {
+					t.Fatalf("publish %d: got a %v frame, want an event", n, got["type"])
+				}
+			}
+			// next waits for the start of the subscriber's next message, and number
+			// reads the rest of it.
+			next := func() io.Reader {
+				t.Helper()
+				_, r, err := sub.Reader(context.Background())
+				if err != nil {
+					t.Fatalf("the subscriber lost its connection: %v", err)
+				}
+				return r
+			}
+			number := func(r io.Reader) int {
+				t.Helper()
+				var event struct{ Data struct{ N int } }
+				raw, err := io.ReadAll(r)
+				if err == nil {
+					err = json.Unmarshal(raw, &event)
+				}
+				if err != nil {
+					t.Fatalf("reading an event: %v", err)
+				}
+				return event.Data.N
+			}
+
+			var first io.Reader
+			dropped := raised(t, metrics.Dropped, func() {
+				publish(1)
+				// The start of it is here, so writePump has taken it from the queue and
+				// cannot finish it. Everything after it has to queue.
+				first = next()
+				for n := 2; n <= events; n++ {
+					publish(n)
+				}
+				// readPump takes one message at a time, so by the time this is answered
+				// every event has been offered to the subscriber as well.
+				ask(t, pub, "unsubscribe", "public-none")
+			})
+			if want := (map[string]float64{"reason=" + tc.reason: events - 1 - sendUnmeteredFrames}); !maps.Equal(dropped, want) {
+				t.Fatalf("the drop counter rose by %v, want %v", dropped, want)
+			}
+
+			got, want := []int{number(first)}, []int{1}
+			for i := 0; i < sendUnmeteredFrames; i++ {
+				got, want = append(got, number(next())), append(want, tc.queued+i)
+			}
+			publish(events + 1)
+			got, want = append(got, number(next())), append(want, events+1)
+			if !slices.Equal(got, want) {
+				t.Errorf("the subscriber got the events %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestDropPoliciesKeepLittleInSocket: what the kernel has taken for a client can
+// no longer be dropped, and a ping waits behind it. On Linux that was almost 2 MB
+// here, and a client that read less than about 250 KB/s was disconnected for a late
+// pong. The subscriber reads nothing, so an event that was not dropped is in its
+// queue or in the kernel.
+func TestDropPoliciesKeepLittleInSocket(t *testing.T) {
+	const events, size = 100, 50_000
+	for reason, policy := range map[string]Policy{"drop_oldest": PolicyDropOldest{}, "drop_newest": PolicyDropNewest{}} {
+		t.Run(reason, func(t *testing.T) {
+			waitNoConns(t) // one of an earlier test could still count a drop
+			// However slow the machine is, only the policy may act here.
+			setWriteDeadline(t, time.Hour)
+			setKeepalive(t, time.Hour, time.Hour)
+			wsURL := serveSharedRun(t, policy)
+			sub, pub := dialReady(t, wsURL), dialReady(t, wsURL)
+			join(t, sub, "public-x")
+			join(t, pub, "public-x")
+
+			dropped := raised(t, metrics.Dropped, func() {
+				event := map[string]any{"type": "publish", "channel": "public-x", "data": strings.Repeat("x", size)}
+				for i := 0; i < events; i++ {
+					sendJSON(t, pub, event)
+					if got := readJSON(t, pub); got["type"] != "event" {
+						t.Fatalf("publish %d: got a %v frame, want an event", i, got["type"])
+					}
+				}
+				// As above: once this is answered, every event has been offered to the
+				// subscriber as well.
+				ask(t, pub, "unsubscribe", "public-none")
+			})
+			inKernel := events - sendUnmeteredFrames - int(dropped["reason="+reason])
+			if inKernel*size > 1<<20 {
+				t.Errorf("the kernel took %d events of %d bytes for a client that reads nothing, want at most 1 MiB", inKernel, size)
+			}
+		})
+	}
+}
+
 // TestAdmittedBurstKeepsReadersConnected is the regression for a send queue
 // smaller than the publish burst. The queue held 64 frames while a fresh conn
 // may publish 100 at once, and readPump handles a burst that is already in
@@ -584,7 +751,7 @@ func TestAdmittedLargeFrameBurstKeepsReadersConnected(t *testing.T) {
 	const subscribers = 20
 	const burst = defaultConnPublishBurst
 	const payload = 16_000
-	wsURL := serveSharedRun(t)
+	wsURL := serveSharedRun(t, PolicyDisconnect{})
 
 	type result struct {
 		events int

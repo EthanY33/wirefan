@@ -19,7 +19,7 @@ func TestSnapshotBasicTracksCollectors(t *testing.T) {
 	Connections.Inc()
 	Published.Inc()
 	Dropped.WithLabelValues("slow_consumer").Inc()
-	Dropped.WithLabelValues("closed").Inc()
+	Dropped.WithLabelValues("drop_oldest").Inc()
 
 	after := SnapshotBasic()
 	if got := after["connections"] - before["connections"]; got != 2 {
@@ -174,6 +174,9 @@ func TestSeriesExposedBeforeFirstEvent(t *testing.T) {
 		},
 		"wirefan_upgrade_rejected_total": {
 			"reason=bad_key", "reason=draining", "reason=phantom_cap", "reason=store_error",
+		},
+		"wirefan_messages_dropped_total": {
+			"reason=drop_newest", "reason=drop_oldest", "reason=slow_consumer",
 		},
 	} {
 		slices.Sort(got[name])

@@ -60,6 +60,7 @@ type appConfig struct {
 	dbPath      string      // sqlite file path; empty means <state-dir>/wirefan.db
 	registry    string      // "sync-map" | "sharded"
 	fanout      string      // "per-conn" | "sharded"
+	policy      string      // "disconnect" | "drop-oldest" | "drop-newest"; empty means "disconnect"
 	limits      conn.Limits // a field that is 0 means its default
 	showVersion bool        // --version: print versionLine and exit
 }
@@ -146,6 +147,22 @@ func newFanout(kind string) (fanout.Fanout, error) {
 	}
 }
 
+// newPolicy selects what happens to a client that falls behind, per
+// --slow-consumer-policy. Only PolicyDisconnect tells the client that it missed
+// something, so it is the default, also for an appConfig that names no policy.
+func newPolicy(kind string) (conn.Policy, error) {
+	switch kind {
+	case "", "disconnect":
+		return conn.PolicyDisconnect{}, nil
+	case "drop-oldest":
+		return conn.PolicyDropOldest{}, nil
+	case "drop-newest":
+		return conn.PolicyDropNewest{}, nil
+	default:
+		return nil, errors.New("unknown slow-consumer policy: " + kind)
+	}
+}
+
 // parseKeyIPLimit reads the limit on how much of one API key's budget a single
 // client address may use: requests per second from WIREFAN_KEY_IP_RATE and the
 // burst from WIREFAN_KEY_IP_BURST. A rate of 0 means no limit, which is the
@@ -197,6 +214,10 @@ func run(ctx context.Context, cfg appConfig) error {
 	if err != nil {
 		return err
 	}
+	policy, err := newPolicy(cfg.policy)
+	if err != nil {
+		return err
+	}
 	fan, err := newFanout(cfg.fanout)
 	if err != nil {
 		return err
@@ -223,7 +244,7 @@ func run(ctx context.Context, cfg appConfig) error {
 		Fanout:        fan,
 		RateLimit:     rl,
 		KeyIPLimit:    keyIPLimit,
-		Policy:        conn.PolicyDisconnect{},
+		Policy:        policy,
 		Hub:           h,
 		Limits:        limits,
 	})
@@ -321,6 +342,7 @@ func parseFlags(args []string) (appConfig, error) {
 	dbPath := fs.String("db-path", "", "sqlite database file (default <state-dir>/wirefan.db; state dir is $WIREFAN_STATE_DIR or ./var)")
 	registryKind := fs.String("registry", "sync-map", "channel registry implementation: sync-map or sharded")
 	fanoutKind := fs.String("fanout", "per-conn", "fanout implementation: per-conn or sharded (worker pool sized to GOMAXPROCS)")
+	policyKind := fs.String("slow-consumer-policy", "disconnect", "what happens to a client that falls behind: disconnect closes it, drop-oldest and drop-newest keep it connected and drop messages without telling it")
 	limits := conn.Limits{}.WithDefaults()
 	limitFlags := []struct {
 		name     string
@@ -357,6 +379,9 @@ func parseFlags(args []string) (appConfig, error) {
 	}
 	if *fanoutKind != "per-conn" && *fanoutKind != "sharded" {
 		return appConfig{}, errors.New("--fanout must be per-conn or sharded")
+	}
+	if *policyKind != "disconnect" && *policyKind != "drop-oldest" && *policyKind != "drop-newest" {
+		return appConfig{}, errors.New("--slow-consumer-policy must be disconnect, drop-oldest or drop-newest")
 	}
 	for _, f := range limitFlags {
 		if *f.value < f.min || *f.value > f.max {
@@ -419,6 +444,7 @@ func parseFlags(args []string) (appConfig, error) {
 		dbPath:   *dbPath,
 		registry: *registryKind,
 		fanout:   *fanoutKind,
+		policy:   *policyKind,
 		limits:   limits,
 	}, nil
 }

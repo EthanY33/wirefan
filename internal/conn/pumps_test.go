@@ -86,7 +86,7 @@ func serveRunOn(t *testing.T, h *hub.Hub) (string, <-chan time.Time) {
 // shared by every dialed conn, so a publish on one conn reaches the
 // subscribers on the others (serveRun gives each conn a registry of its
 // own). The limits are the production ones. Each conn gets its own socket id.
-func serveSharedRun(t *testing.T) string {
+func serveSharedRun(t *testing.T, pol Policy) string {
 	t.Helper()
 	reg := registry.NewSyncMap()
 	h := hub.New()
@@ -100,7 +100,7 @@ func serveSharedRun(t *testing.T) string {
 			SigningSecret: "test-signing-secret",
 			Fanout:        fan,
 			RateLimit:     rl,
-			Policy:        PolicyDisconnect{},
+			Policy:        pol,
 			Hub:           h,
 		})
 	}))
@@ -240,7 +240,7 @@ func TestSendQueueDrainsWhilePongPending(t *testing.T) {
 	// The pong wait is far longer than the pong is held back, so the
 	// liveness check cannot be what ends the conn.
 	setKeepalive(t, 600*time.Millisecond, 5*time.Second)
-	wsURL := serveSharedRun(t)
+	wsURL := serveSharedRun(t, PolicyDisconnect{})
 
 	// Raw, because a websocket.Conn answers pings by itself.
 	nc, br := rawDial(t, wsURL)

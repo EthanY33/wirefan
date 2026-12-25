@@ -57,7 +57,11 @@ func serveLimits(t *testing.T, l Limits) (string, registry.Registry) {
 // any size a test sends.
 func dialReady(t *testing.T, wsURL string) *websocket.Conn {
 	t.Helper()
-	c := dialWS(t, wsURL)
+	return ready(t, dialWS(t, wsURL))
+}
+
+func ready(t *testing.T, c *websocket.Conn) *websocket.Conn {
+	t.Helper()
 	c.SetReadLimit(4 << 20)
 	if got := readJSON(t, c); got["type"] != "connected" {
 		t.Fatalf("hello: %+v", got)

@@ -76,6 +76,14 @@ var (
 // longer ends the conn. A var so tests can shorten it.
 var writeDeadline = 10 * time.Second
 
+// dropSocketBuffer is the send buffer Run asks for on the TCP connection when the
+// policy drops messages; Linux makes it twice as large. A policy can only drop
+// what is still in the send queue. What the kernel has taken goes to the client
+// however old it gets, and a ping waits behind it. By default that can be several
+// MB, so a client that read less than about 250 KB/s could not answer a ping
+// within pongWait and was disconnected, although it never stopped reading.
+const dropSocketBuffer = 64 << 10
+
 // closeHandshakeTimeout bounds a server-side close handshake (CloseFrame).
 // coder/websocket gives writing the close frame and reading the reply 5 s
 // each, but not discarding the rest of a frame the peer stopped sending
@@ -271,7 +279,8 @@ type netConnKey struct{}
 // it: Run finds the connection under the upgraded WebSocket in its ctx and
 // closes it when coder/websocket cannot (see CloseFrame and CloseNow).
 // Without it Run still works, but a peer that stalls mid-frame during a
-// server-side close handshake keeps its socket open.
+// server-side close handshake keeps its socket open, and a drop policy reaches
+// less of what waits for a client (see dropSocketBuffer).
 func WithNetConn(ctx context.Context, nc net.Conn) context.Context {
 	return context.WithValue(ctx, netConnKey{}, nc)
 }
@@ -322,6 +331,14 @@ func Run(ctx context.Context, ws *websocket.Conn, socketID, apiKeyID string, d D
 		closeReq:      make(chan struct{}, 1),
 		subs:          map[string]*registry.Channel{},
 		limits:        limits,
+	}
+
+	switch d.Policy.(type) {
+	case PolicyDropOldest, PolicyDropNewest:
+		// Only a real socket has this method, not the pipe of a test.
+		if nc, ok := netConn.(interface{ SetWriteBuffer(bytes int) error }); ok {
+			_ = nc.SetWriteBuffer(dropSocketBuffer)
+		}
 	}
 
 	// runCtx exists before Hub.Add so a Drain that force-closes this conn

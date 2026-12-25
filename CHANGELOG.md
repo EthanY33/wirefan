@@ -60,6 +60,14 @@ exactly what that covers.
   the value it always had. A value outside its range is an error at startup
   that names the flag and the range. "Tuning limits" in section 10 of
   `docs/DEPLOY.md` says what raising each one costs.
+- `--slow-consumer-policy` decides what happens to a client that falls
+  behind: `disconnect` (the default, as before), `drop-oldest` or
+  `drop-newest`. With a drop policy the client stays connected and is not
+  told that it missed messages, on any channel.
+  `wirefan_messages_dropped_total` counts them under the new reasons
+  `drop_oldest` and `drop_newest`. A client that takes nothing, or very
+  little, for 10 seconds is still disconnected. See "Clients that fall behind"
+  in section 10 of `docs/DEPLOY.md`.
 - The metric `wirefan_rate_limited_total` counts the requests that a rate
   limit refused, by whose limit it was (`scope`: `conn`, `key_ip` or `key`)
   and by kind (`op`: `publish` or `control`).
@@ -68,9 +76,10 @@ exactly what that covers.
   `key_revoked`, `shutdown`, `liveness` or `write_timeout`. Section 9 of
   `docs/DEPLOY.md` explains each one and has three example queries to alert
   on.
-- Every reason of `wirefan_upgrade_rejected_total` is on `/metrics` from the
-  start, with the value 0, so `rate()` and `increase()` no longer miss the
-  first refusal.
+- Every reason of `wirefan_upgrade_rejected_total` and of
+  `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
+  value 0, so `rate()` and `increase()` no longer miss the first refusal or
+  drop.
 - `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
   that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
   "Idle connections"; no result is published yet. The raw files of every run

@@ -58,7 +58,7 @@ var (
 	})
 	Dropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "wirefan_messages_dropped_total",
-		Help: "Messages not delivered to a subscriber, by reason (slow_consumer: its send buffer was full).",
+		Help: "Messages not delivered to a subscriber because its send buffer was full, by reason (slow_consumer: the subscriber is disconnected; drop_oldest: the message that waited longest was dropped to make room, or the new one that still did not fit; drop_newest: the new message was dropped).",
 	}, []string{"reason"})
 	Latency = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "wirefan_broadcast_latency_seconds",
@@ -168,6 +168,9 @@ func realRegister() {
 		for _, op := range []string{"publish", "control"} {
 			RateLimited.WithLabelValues(scope, op)
 		}
+	}
+	for _, reason := range []string{"slow_consumer", "drop_oldest", "drop_newest"} {
+		Dropped.WithLabelValues(reason)
 	}
 	for _, reason := range []string{"client", "message_too_big", "slow_consumer", "key_revoked", "shutdown", "liveness", "write_timeout"} {
 		ConnClosed.WithLabelValues(reason)

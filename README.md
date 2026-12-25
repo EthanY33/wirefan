@@ -147,7 +147,8 @@ delay the others: when its buffer fills it is disconnected (with close code
 1008 when its socket still accepts one) and everyone else keeps receiving.
 The buffer holds more messages than the largest burst one key's rate limits
 admit, so a burst within the byte limit cannot by itself fill it for a reader
-that is keeping up.
+that is keeping up. With `--slow-consumer-policy` a slow reader can stay
+connected and miss messages instead.
 
 <p align="center">
   <img src="docs/img/private-channel-auth.png" alt="Sequence diagram: the browser connects and learns its socket_id, asks your app server for access, your app server calls /v1/auth/sign with the key secret, wirefan returns a token, and the browser subscribes with it" width="100%">

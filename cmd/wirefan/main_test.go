@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/EthanY33/wirefan/internal/conn"
+	"github.com/EthanY33/wirefan/internal/metrics"
 	"github.com/EthanY33/wirefan/internal/server"
 	"github.com/coder/websocket"
+	dto "github.com/prometheus/client_model/go"
 )
 
 func TestRunReturnsOnContextCancel(t *testing.T) {
@@ -144,6 +146,45 @@ func TestRunBootsWithShardedSelections(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("run did not return within 2s of ctx cancel")
+	}
+}
+
+// TestParseFlagsSlowConsumerPolicy: a client that falls behind is disconnected,
+// as in 1.0, unless the operator picks a drop policy. Any other value is
+// refused, an empty one too: it is what a variable that is not set leaves.
+func TestParseFlagsSlowConsumerPolicy(t *testing.T) {
+	parse := func(args ...string) (conn.Policy, error) {
+		cfg, err := parseFlags(append([]string{"--allowed-origins=https://example.com"}, args...))
+		if err != nil {
+			return nil, err
+		}
+		return newPolicy(cfg.policy)
+	}
+	if got, err := parse(); err != nil || got != (conn.PolicyDisconnect{}) {
+		t.Errorf("without the flag: got %T and error %v, want PolicyDisconnect", got, err)
+	}
+	for value, want := range map[string]conn.Policy{
+		"disconnect":  conn.PolicyDisconnect{},
+		"drop-oldest": conn.PolicyDropOldest{},
+		"drop-newest": conn.PolicyDropNewest{},
+	} {
+		if got, err := parse("--slow-consumer-policy=" + value); err != nil || got != want {
+			t.Errorf("%q: got %T and error %v, want %T", value, got, err, want)
+		}
+	}
+	for _, value := range []string{"", "drop_oldest", "Disconnect", "block"} {
+		_, err := parse("--slow-consumer-policy=" + value)
+		if want := "--slow-consumer-policy must be disconnect, drop-oldest or drop-newest"; err == nil || err.Error() != want {
+			t.Errorf("%q: got error %v, want %q", value, err, want)
+		}
+	}
+
+	// The other tests build an appConfig by hand and name no policy.
+	if got, err := newPolicy(""); err != nil || got != (conn.PolicyDisconnect{}) {
+		t.Errorf("an appConfig without a policy: got %T and error %v, want PolicyDisconnect", got, err)
+	}
+	if got, err := newPolicy("block"); err == nil {
+		t.Errorf("newPolicy accepted %q and returned %T", "block", got)
 	}
 }
 
@@ -357,6 +398,41 @@ func TestLimitFlagsReachConns(t *testing.T) {
 	}
 	if _, _, err := a.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
 		t.Fatalf("a message of %d bytes: got %v, want close code 1009", maxFrame+1, err)
+	}
+}
+
+// TestSlowConsumerPolicyReachesConns: a policy that is parsed and then not passed
+// on would change nothing. The client here publishes to itself and never reads,
+// so once every buffer on the way is full the server has to drop a message, and
+// the counter tells which policy did it.
+func TestSlowConsumerPolicyReachesConns(t *testing.T) {
+	dial := serveFlags(t, "--slow-consumer-policy=drop-newest", "--max-frame-bytes=1048576")
+	dropped := func(reason string) float64 {
+		var m dto.Metric
+		if err := metrics.Dropped.WithLabelValues(reason).Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetCounter().GetValue()
+	}
+	newest, disconnected := dropped("drop_newest"), dropped("slow_consumer")
+
+	ctx := context.Background()
+	event := `{"type":"publish","channel":"public-x","data":"` + strings.Repeat("x", 1_000_000) + `"}`
+	var c *websocket.Conn
+	// Four events fill the send queue, and a few more the socket buffers.
+	for i := 0; dropped("drop_newest") == newest; i++ {
+		if n := dropped("slow_consumer") - disconnected; n != 0 || i == 100 {
+			t.Fatalf("after %d events of 1 MB, none of them read: %v dropped as slow_consumer and 0 as drop_newest", i, n)
+		}
+		message := event
+		if c == nil {
+			c, message = dial(), `{"type":"subscribe","channel":"public-x"}`
+		}
+		if err := c.Write(ctx, websocket.MessageText, []byte(message)); err != nil {
+			// The server closes a client that takes nothing for 10 s, whatever the
+			// policy. On a machine that slow, start over.
+			c = nil
+		}
 	}
 }
 

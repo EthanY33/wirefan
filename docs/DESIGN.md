@@ -23,9 +23,10 @@ loopback admin listener; one sqlite file (or memory); WebSocket
 upgrade at `/v1/connect`; REST control plane at `/v1/*`;
 per-subscriber FIFO ordering (each subscriber sees a single
 publisher's messages on a single channel in publish order); three
-slow-consumer backpressure policies, of which a shipped binary uses
-**disconnect** (§9); two `Fanout` and two `Registry` impls selectable
-at boot (`--fanout`, `--registry`) for benchmark comparability.
+slow-consumer backpressure policies, **disconnect** unless
+`--slow-consumer-policy` names another (§9); two `Fanout` and two
+`Registry` impls selectable at boot (`--fanout`, `--registry`) for
+benchmark comparability.
 Beside the server, `clients/js` holds `@wirefan/client`, a TypeScript
 client SDK (0.1.0, not yet published to npm, versioned separately
 from the server per COMPATIBILITY.md). Its vendored build,
@@ -829,13 +830,15 @@ multi-host design sketch, not a 1.x feature.
 
 ## 9. Backpressure
 
-Three policies, defined in `internal/conn/policy.go`:
+Three policies, defined in `internal/conn/policy.go`. The operator picks
+one for the whole server with `--slow-consumer-policy`
+(`cmd/wirefan/main.go: newPolicy`):
 
-| Policy             | Behaviour when send chan (256 frames, 1 MiB past the first 64) is full |
-| ------------------ | ------------------------------------------------------------------- |
-| `PolicyDisconnect` | **Default.** Returns `ErrSlowConsumer`; conn is closed with a best-effort 1008. |
-| `PolicyDropOldest` | Evicts the head of the chan and enqueues the new message; if an ack or error frame took the freed slot, or the freed bytes are not enough, drops the new one. Never blocks, never errors. |
-| `PolicyDropNewest` | Drops the new message. Never errors.                               |
+| Policy             | Flag value    | Behaviour when send chan (256 frames, 1 MiB past the first 64) is full |
+| ------------------ | ------------- | ---------------------------------------------------- |
+| `PolicyDisconnect` | `disconnect`  | **Default.** Returns `ErrSlowConsumer`; conn is closed with a best-effort 1008. |
+| `PolicyDropOldest` | `drop-oldest` | Evicts the head of the chan and enqueues the new message; if an ack or error frame took the freed slot, or the freed bytes are not enough, drops the new one. Never blocks, never errors. |
+| `PolicyDropNewest` | `drop-newest` | Drops the new message. Never errors.                 |
 
 Why disconnect is the default: in a fan-out broadcaster, a slow
 subscriber is a *correctness* problem, not just a throughput
@@ -844,18 +847,44 @@ is no longer FIFO from any individual publisher's point of view:
 they're missing messages but don't know which. Disconnect lets the
 client reconnect with a clean slate; it's a clear signal, not a
 silent corruption. This is the standard "correctness over availability
-for slow consumers" trade. The drop policies are implemented and
-unit-tested for operators who want lossy semantics (telemetry
-streams, "best effort" channels), but they are not operator-selectable
-in 1.0: `cmd/wirefan/main.go` passes `PolicyDisconnect{}` and no flag
-changes it (§14, Not in 1.0).
+for slow consumers" trade. The drop policies are for operators who want
+lossy semantics (telemetry streams, "best effort" channels) and accept
+that no client is told what it missed.
 
-Only the disconnect path is counted: each message a full buffer
-refuses under `PolicyDisconnect` increments
-`wirefan_messages_dropped_total{reason="slow_consumer"}`, while the
-drop policies discard without counting. The disconnect path also
-attempts a 1008 close; delivery is best effort (§3.2, invariant 2),
-so a fully stalled client may see 1006 instead.
+Every message lost is counted in `wirefan_messages_dropped_total`.
+`slow_consumer` counts each one a full buffer refuses under
+`PolicyDisconnect`, `drop_newest` the same under `PolicyDropNewest`, and
+`drop_oldest` each evicted frame, plus the new message when it still does
+not fit. The disconnect path also attempts a 1008 close; delivery is best
+effort (§3.2, invariant 2), so a fully stalled client may see 1006
+instead.
+
+Two limits of the drop policies are deliberate:
+
+- They do not keep a stuck client. The write deadline and the ping check
+  (§10) end the conn whatever the policy is, so a client that takes
+  nothing for 10 s is gone (1006). Without them, a peer that never reads
+  could hold a full queue, up to about 4 MiB, for as long as it likes.
+- Acks and error frames wait in the same chan, so `drop-oldest` can evict
+  one, and the client then runs into its own ack timeout. A full chan
+  refuses them under every policy already, so clients have to cope with a
+  lost answer anyway, and a second chan would let an ack overtake events.
+  The queue holds encoded frames and does not look inside them, so an
+  evicted ack is counted like an event.
+
+A drop policy only reaches what is still in the send chan. What the kernel
+has taken goes to the client however old it gets, and a ping waits behind
+it. Linux gives a connection from the same host, which is what a reverse
+proxy has, a send buffer of 2.6 MB. In a test through such a proxy, a client
+that read 200 KB/s answered its ping too late and was disconnected, although
+it never stopped reading. So under a drop policy `Run` sets that buffer to 64
+KiB (`dropSocketBuffer`; Linux makes it 128 KiB). In the same test clients
+then stayed connected at 50 KB/s, but not at 30: what the proxy itself
+buffers is out of reach. The price is speed for a client that is far away and
+connects without a proxy. No more than one buffer can be on its way at a
+time, which at a round trip of 100 ms is about 650 KB/s. `PolicyDisconnect`
+leaves the buffer to the kernel, because there a large one keeps clients
+connected through a burst.
 
 The signal path from `Send` to disconnect is non-blocking via a
 buffered `closeReq chan struct{}` of size 1: multiple concurrent
@@ -880,6 +909,7 @@ Every limit exists to bound a specific failure mode. Sources:
 | Max channels per connection     | 64 (`--max-channels-per-conn`) | Single-conn worst case for the registry. |
 | Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
 | Send chan size                  | 256 frames, or 56 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading, and than one conn may send at once, so every request gets its answer; the first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
+| TCP send buffer of a conn       | 64 KiB under a drop policy (128 KiB on Linux), otherwise the kernel's choice | What a drop policy can no longer drop, and what a ping waits behind (§9). |
 | Rate per API key, sustained / burst | 100/s / 200 (`--key-rate`, `--key-burst`) | Shared by every conn on the key; publish, subscribe and unsubscribe all draw from it. |
 | Rate per client address on one API key, sustained / burst | off (`WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`) | What one visitor may take of a key that many people share; charged after the per-connection bucket and before the per-key one. IPv6 counted per /64. |
 | Publish rate per connection, sustained / burst | 50/s / 100 (`--conn-publish-rate`, `--conn-publish-burst`) | One socket's publishes, charged before the per-key bucket. |
@@ -958,10 +988,10 @@ Soft vs hard:
   `RATE_LIMITED_CONN`, `RESERVED_CHANNEL`, `BAD_CHANNEL` (including a
   name over 128 bytes).
 - *Hard* (closes the conn): message size (1009), slow consumer
-  (1008), key revoked (1008), failed ping/pong liveness check (no
-  close frame; the client sees 1006), write deadline expired (no
-  close frame; 1006), protocol error (1002, sent by the library),
-  drain (1001).
+  (1008, unless a drop policy is set, §9), key revoked (1008), failed
+  ping/pong liveness check (no close frame; the client sees 1006), write
+  deadline expired (no close frame; 1006), protocol error (1002, sent by
+  the library), drain (1001).
 
 The limits that name a flag or a variable are set at startup, and so is
 the choice of store, registry and fanout. Everything else in the table is
@@ -988,8 +1018,9 @@ Three layers: Prometheus metrics, slog logs, and pprof.
     registry through a `GaugeFunc`; includes `_wirefan-stats`)
   - `wirefan_messages_published_total` (counter: publishes accepted
     for fanout)
-  - `wirefan_messages_dropped_total{reason}` (counter; the only
-    reason emitted is `slow_consumer`, on the disconnect path, §9)
+  - `wirefan_messages_dropped_total{reason}` (counter: messages lost to
+    a full send chan. The reason follows from the policy, §9:
+    `slow_consumer`, `drop_oldest` or `drop_newest`)
   - `wirefan_broadcast_latency_seconds` (histogram, exp buckets
     starting at 100µs; time spent in `Fanout.Broadcast`: pushing the
     frame onto every subscriber's send buffer under `per-conn`, only
@@ -1014,9 +1045,9 @@ Three layers: Prometheus metrics, slog logs, and pprof.
     its own; when those run out it is `liveness` for our ping and
     `write_timeout` for the client's)
 
-  Every series of the last two and of `wirefan_upgrade_rejected_total`
-  is exposed at 0 from the start, so `rate()` sees the first event. No
-  label carries a key id or a client address.
+  Every series of the four with labels is exposed at 0 from the start, so
+  `rate()` sees the first event. No label carries a key id or a client
+  address.
 - **slog**: log calls go through `log/slog`'s default logger. Nothing
   installs a handler, so Go's default applies: text lines on stderr,
   Info level and above. There is no handler or level selection in
@@ -1171,8 +1202,11 @@ lets 1.x minors add flags, metrics and label values), so each is a
 candidate for a 1.x minor rather than a 2.0 change:
 
 - **Operator-selectable slow-consumer policy.** The spec called for a
-  global flag plus a per-channel REST attribute. The drop policies
-  exist and are tested (§9), but nothing selects them.
+  global flag plus a per-channel REST attribute. In 1.0 the drop policies
+  exist and are tested, but nothing selects them. Later releases have the
+  flag, `--slow-consumer-policy` (§9). There is still no setting per
+  channel: channels appear with their first subscriber and have no stored
+  settings.
 - **Resource-limit flags.** The spec made the limits
   flag-configurable (`--max-channels-per-conn`,
   `--max-subscribers-per-channel`, `--max-frame-bytes`, the per-key

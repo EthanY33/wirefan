@@ -114,11 +114,11 @@ numbers do not).
 1. `cmd/wirefan/main.go: main`: sets up the SIGINT/SIGTERM-cancelable
    context and calls `parseFlags` (`--version` prints and exits).
 2. `cmd/wirefan/main.go: run`: opens the store, resolves the admin token,
-   generates the per-boot token-signing secret, picks the registry and
-   fanout, builds the per-key rate limiter from `--key-rate` and
-   `--key-burst` (and, if `WIREFAN_KEY_IP_RATE` is set, the one per client
-   address on a key: `parseKeyIPLimit`), the `hub.Hub` and the server
-   (with `conn.PolicyDisconnect{}` as the backpressure policy). It starts
+   generates the per-boot token-signing secret, picks the registry, the
+   backpressure policy and the fanout from their flags, builds the per-key
+   rate limiter from `--key-rate` and `--key-burst` (and, if
+   `WIREFAN_KEY_IP_RATE` is set, the one per client address on a key:
+   `parseKeyIPLimit`), the `hub.Hub` and the server. It starts
    `hub.PublishStatsLoop` (a `_wirefan-stats` event every 5 s, sent with
    `hub.Broadcast` directly, not through the fanout) and
    `registry.SweepLoop` (removes channels with no subscribers once a
@@ -201,7 +201,8 @@ numbers do not).
     For a `Conn`, `Send` runs the backpressure `Policy`
     (`internal/conn/policy.go: Policy`); on `ErrSlowConsumer` it counts
     a drop and signals `Run`, which closes the conn with WebSocket code
-    1008 before stopping the pumps.
+    1008 before stopping the pumps. The two drop policies never return it:
+    they count what they drop themselves, and the conn stays open.
 
 **Key revoke.**
 
@@ -236,7 +237,7 @@ only counters end in `_total`.
 | `wirefan_channels` | gauge, read at scrape time | `registry.Len`, installed by `metrics.SetChannelSource` in `cmd/wirefan/main.go: run` |
 | `wirefan_messages_published_total` | counter | `internal/conn/handler.go: handlePublish` |
 | `wirefan_broadcast_latency_seconds` | histogram | `handlePublish`, around `Fanout.Broadcast` |
-| `wirefan_messages_dropped_total{reason}` | counter | `internal/conn/handler.go: Conn.Send` (`slow_consumer`) |
+| `wirefan_messages_dropped_total{reason}` | counter | `internal/conn/handler.go: Conn.Send` (`slow_consumer`), `internal/conn/policy.go` (`drop_oldest`, `drop_newest`) |
 | `wirefan_upgrade_rejected_total{reason}` | counter | `internal/server/upgrade.go: ServeHTTP` (`bad_key`, `store_error`, `phantom_cap`, `draining`) |
 | `wirefan_auth_failures_total` | counter | `internal/conn/handler.go: handleSubscribe` |
 | `wirefan_rate_limited_total{scope, op}` | counter | `internal/conn/handler.go: sendRateLimited` (`conn`, `key_ip`, `key`; `publish`, `control`) |
@@ -273,7 +274,7 @@ only counters end in `_total`.
 | ----------------------------------- | ----------------------------------------------------- |
 | Add a new client→server message     | `internal/conn/handler.go` (extend `incoming` + `handle`) |
 | Add a new HTTP route                | `internal/server/rest.go` (`RegisterPublic` / `RegisterAdmin`), or `server.go: New` for top-level |
-| Tune backpressure / write a Policy  | `internal/conn/policy.go`; the active policy is set in `cmd/wirefan/main.go: run` (no flag) |
+| Tune backpressure / write a Policy  | `--slow-consumer-policy` (`cmd/wirefan/main.go: newPolicy`); `internal/conn/policy.go` |
 | Tune the per-key rate limit         | `--key-rate`, `--key-burst` (`cmd/wirefan/main.go: parseFlags`; the limiter is built in `run`) |
 | Limit one client address on a key   | `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST` env (`cmd/wirefan/main.go: parseKeyIPLimit`; charged in `internal/conn/handler.go: allowKey`) |
 | Tune the per-conn rate limits       | `--conn-publish-rate`, `--conn-publish-burst`; for subscribes and unsubscribes `defaultConnControlRate` and `Limits.controlBurst` in `internal/conn/conn.go` |
@@ -328,7 +329,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/server/store_error_test.go`: a key store read failure answers
   503, not 401, on /v1/connect and /v1/auth/sign.
 - `internal/conn/handler_test.go`: protocol message dispatch, tokens,
-  limits, error-frame `op`/`channel`, payloads not inflated by escaping.
+  limits, slow readers under each policy, error-frame `op`/`channel`,
+  payloads not inflated by escaping.
 - `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
   messages into `handle` and the rules for every frame that comes out.
 - `internal/conn/limits_test.go`: a client running into each limit an
@@ -342,7 +344,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   production timers; `-short` skips it.
 - `internal/conn/conn_test.go`: `Run` teardown (oversize message, key
   closed before `Hub.Add`, close handshake stalled mid-frame).
-- `internal/conn/policy_test.go`: backpressure policies in isolation.
+- `internal/conn/policy_test.go`: backpressure policies in isolation, and
+  what each one counts as dropped.
 - `internal/conn/sendqueue_test.go`: send queue frame and byte bounds.
 - `internal/fanout/*_test.go`: each fanout impl has its own tests (the
   leak test in `internal/server` runs under both).

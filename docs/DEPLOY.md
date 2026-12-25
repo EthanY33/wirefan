@@ -538,10 +538,13 @@ client:
   seconds after each sweep has removed the unsubscribed stats channel.
 - `wirefan_messages_published_total` (counter): messages accepted for
   fanout.
-- `wirefan_messages_dropped_total{reason="slow_consumer"}` (counter):
-  events not delivered because a subscriber's send buffer was full; that
-  subscriber is then disconnected. Nonzero is the documented at-most-once
-  behavior, not a bug. The series is absent until the first drop.
+- `wirefan_messages_dropped_total{reason}` (counter): messages not
+  delivered because a subscriber's send buffer was full. Nonzero is the
+  documented at-most-once behavior, not a bug. The reason follows from
+  `--slow-consumer-policy` (section 10): `slow_consumer` (the default; the
+  subscriber is then disconnected), `drop_oldest` or `drop_newest` (it
+  stays connected and is not told). `drop_oldest` can include answers to
+  the subscriber's own requests, which wait in the same buffer.
 - `wirefan_broadcast_latency_seconds` (histogram): how long a publish
   spends in the fanout call. With the default `--fanout=per-conn` that is
   queueing the event on every subscriber's send buffer (not the network
@@ -735,6 +738,37 @@ What raising one costs:
   100 KB per second, and twice that if it sends pings of its own, which
   browsers do not: the answer to one waits behind the message for at most 5
   seconds.
+
+### Clients that fall behind
+
+A client that reads more slowly than messages arrive is disconnected once
+its send buffer is full. `--slow-consumer-policy` can keep it connected and
+drop messages instead. Set it like the flags above, for example
+`--slow-consumer-policy=drop-oldest`:
+
+| Value | When a client's send buffer is full |
+| --- | --- |
+| `disconnect` (default) | The client is closed with code `1008`. |
+| `drop-oldest` | The message that has waited longest is dropped, so the client stays close to the present. |
+| `drop-newest` | The new message is dropped. |
+
+**With a drop policy no client is told that it missed something**, and the
+policy applies to every channel of the server. Use one only if the latest
+value is all that matters everywhere, as on a live dashboard. The only
+trace is `wirefan_messages_dropped_total` (section 9).
+
+A drop policy helps clients that are slow, not clients that are stuck. One
+that takes nothing for 10 seconds, or does not answer a ping within 10
+seconds, is disconnected under every policy. That includes a client that
+reads very slowly, because a ping waits behind what was sent before it. In a
+test through a proxy on the same host, clients that read 50 KB per second
+stayed connected, with messages up to 20 seconds old under `drop-oldest` and
+up to 40 under `drop-newest`, and clients that read 30 KB did not. A proxy
+that buffers more moves that limit up.
+
+`drop-oldest` can also drop the answer to a subscribe or unsubscribe.
+`@wirefan/client` treats that as a timeout; another client needs one of its
+own.
 
 ---
 

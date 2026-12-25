@@ -410,7 +410,7 @@ The server closes connections with these codes:
 | ---- | ------------------- | ---------------- | --------------------------------------------- |
 | 1001 | `GoingAway`         | `shutdown`       | Graceful shutdown: the `Hub.Drain` sweep closes every open connection, and a connection whose upgrade completes after the sweep started is closed the same way before `connected`. Connections still open when the 30 s drain window ends are force-closed at the TCP level. |
 | 1002 | `ProtocolError`     | set by the WS library | `coder/websocket` detected a WebSocket protocol violation (for example reserved bits set, an unknown opcode or a malformed control frame). |
-| 1008 | `PolicyViolation`   | `slow consumer`  | Slow-consumer disconnect under `PolicyDisconnect` (see §11). |
+| 1008 | `PolicyViolation`   | `slow consumer`  | The client fell behind and its send buffer was full. Not sent if the operator chose to drop messages instead (see §11). |
 | 1008 | `PolicyViolation`   | `key revoked`    | The connection's API key was revoked with `DELETE /v1/keys/{id}` (§13). Also sent, before any `connected` frame, to a connection whose upgrade overlapped the revoke. |
 | 1009 | `MessageTooBig`     | set by the WS library | Inbound message exceeded the read limit (default 64 KiB, `--max-frame-bytes`, §9). |
 | 1011 | `InternalError`     | `send chan full at start` | The `connected` frame could not be queued at connection start. The send buffer is new and empty at that point, so this is not expected in practice. |
@@ -506,6 +506,8 @@ the queue stays within about 4 MiB in total. At the default message size
 64 of them always fit. With `--max-frame-bytes` at 1 MiB only four
 messages of that size do, so a short burst of them can close a subscriber
 that is reading.
+Under a drop policy (§11) a subscriber misses messages in all of these
+cases instead of being closed.
 
 ## 10. Ordering guarantees
 
@@ -524,9 +526,9 @@ that is reading.
   publisher's events on two different channels may go through different
   worker queues and can then reach a subscriber of both out of order.
 * **At-most-once delivery.** A subscriber that cannot keep up is
-  disconnected (see §11), and events published while a client is
-  disconnected are not replayed. No resend or sequence number is
-  provided.
+  disconnected or, if the operator chose so, misses events without being
+  told (see §11). Events published while a client is disconnected are not
+  replayed. No resend or sequence number is provided.
 
 `event.id` is a ULID, so it embeds the millisecond at which the server
 assigned it. It identifies an event; it MUST NOT be relied on for
@@ -535,28 +537,38 @@ cross-publisher ordering.
 ## 11. Backpressure policies
 
 When a subscriber's per-conn send buffer is full (256 messages, or more
-than 1 MiB once it holds 64; see section 9), a
-`Policy` decides what happens to the event (`internal/conn/policy.go`):
+than 1 MiB once it holds 64; see section 9), a policy decides what happens
+to the event. The operator picks one with `--slow-consumer-policy`. It
+applies to every connection and channel of the server:
 
-| Policy             | Behaviour when buffer is full                                    |
-| ------------------ | ---------------------------------------------------------------- |
-| `PolicyDisconnect` | Returns `ErrSlowConsumer`: the event is not queued, and the conn is closed with **1008** (PolicyViolation), reason `slow consumer`. **The only policy the server uses.** |
-| `PolicyDropOldest` | Evicts the head message and enqueues the new one. If the buffer is still full after the eviction (an ack or error frame took the freed slot, or the evicted message was smaller than the new one), the new message is dropped. Never blocks, never errors. Not selectable. |
-| `PolicyDropNewest` | Drops the new message. Never errors. Not selectable.             |
+| `--slow-consumer-policy` | When the buffer is full                                    |
+| ------------------------ | ---------------------------------------------------------- |
+| `disconnect` (default)   | The event is not queued, and the conn is closed with **1008** (PolicyViolation), reason `slow consumer`. No `error` frame is sent. |
+| `drop-oldest`            | The message that has waited longest is dropped, and the event is queued. If it still does not fit (an ack or error frame took the freed slot, or the dropped message was smaller than the event), the event is dropped as well. |
+| `drop-newest`            | The event is dropped.                                      |
 
-The policy is hardcoded to `PolicyDisconnect` in `cmd/wirefan/main.go`.
-No flag, environment variable or per-channel setting selects another
-one, so the two drop policies exist in code but a shipped binary never
-uses them. Only the disconnect path counts drops: each event refused
-there increments `wirefan_messages_dropped_total{reason="slow_consumer"}`,
-while the drop policies count nothing.
+Each dropped message increments `wirefan_messages_dropped_total`, with the
+reason `slow_consumer`, `drop_oldest` or `drop_newest`. In the code the
+policies are `PolicyDisconnect`, `PolicyDropOldest` and `PolicyDropNewest`
+(`internal/conn/policy.go`).
 
-No `error` frame is sent on the disconnect path: the client sees a
-1008 close.
+Under either drop policy:
+
+* **A client is not told that it missed an event**, on any channel, and
+  cannot tell from the events it does get. Dropping suits data of which
+  only the latest value matters, such as a dashboard or cursor positions.
+* A client can still be disconnected for being slow. The server ends the
+  connection without a close frame (1006) when it cannot write a message
+  within 10 s, or when a ping is not answered within 10 s (§12), and a ping
+  waits behind everything already sent. So these policies help a client
+  that is slow, not one that has stopped reading.
 
 Acks (`subscribed`, `unsubscribed`) and `error` frames share the same
 buffer. If it is full when one of them is queued, that frame
-is dropped silently; this does not disconnect the client.
+is dropped silently; this does not disconnect the client. Under
+`drop-oldest` one that is already queued can be dropped too, to make room
+for an event, and is then counted like an event. Either way the client gets
+no answer to its request and has to time out by itself.
 
 ## 12. Heartbeat
 

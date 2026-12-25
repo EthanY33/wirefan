@@ -245,8 +245,8 @@ run_cell() {
   # Slow-consumer drop check: the server drops events to subscribers whose
   # send buffer is full (wirefan_messages_dropped_total, see
   # internal/conn). Any drop means "delivered" silently undercounts the
-  # offered load, so a nonzero drop counter fails the cell. The CounterVec
-  # emits no series until the first drop; absence is the passing case.
+  # offered load, so a nonzero drop counter fails the cell. The server exposes
+  # every reason at 0 from the start; older ones have no series before a drop.
   local drops total_drops
   drops=$(curl -fsS "${ADMIN}/metrics" | grep '^wirefan_messages_dropped_total' || true)
   if [ -n "$drops" ]; then
