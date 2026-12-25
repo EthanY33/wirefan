@@ -118,10 +118,102 @@ jobs:
         run: shellcheck -S warning scripts/*.sh deploy/*.sh deploy/demo/egress-guard .claude/hooks/on-stop.sh
       - run: bash scripts/check.sh
 
+  systemd-unit:
+    # Runs wirefan under deploy/wirefan.service on the Ubuntu release that
+    # provision.sh sets up. The runner is a full VM, so systemd applies the
+    # whole sandbox, which a container can't show. The steps stay inline, not in
+    # a script, because they add a system user and a service. provision.sh
+    # itself is left out: it downloads Caddy, and a failed download would block
+    # every merge.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        # Named, because only then does a failure inside a pipe fail the step.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install wirefan the way provision.sh does
+        run: |
+          go build -o "$RUNNER_TEMP/" ./cmd/wirefan ./cmd/loadtest
+          sudo useradd --system --no-create-home --home-dir /var/lib/wirefan \
+            --shell /usr/sbin/nologin wirefan
+          sudo install -m 0755 -o root -g root "$RUNNER_TEMP/wirefan" /usr/local/bin/wirefan
+      - name: Security score of the unit on main, then of this one
+        # docs/DEPLOY.md section 5 has the scores. The threshold is this unit's
+        # score times ten, so a worse score fails the job.
+        run: |
+          install_unit() {
+            sed 's/wirefan\.example\.com/localhost/g' | sudo tee /etc/systemd/system/wirefan.service > /dev/null
+            sudo systemctl daemon-reload
+          }
+          systemd-analyze --version
+          git fetch --depth=1 origin main
+          git show FETCH_HEAD:deploy/wirefan.service | install_unit
+          systemd-analyze security wirefan.service
+          install_unit < deploy/wirefan.service
+          systemd-analyze security --threshold=13 wirefan.service
+      - name: Make a blocked system call kill the server
+        # The unit makes such a call fail with EPERM, and wirefan could carry on
+        # without anyone noticing.
+        run: |
+          sudo mkdir /etc/systemd/system/wirefan.service.d
+          printf '[Service]\nSystemCallErrorNumber=kill\n' |
+            sudo tee /etc/systemd/system/wirefan.service.d/kill.conf
+          sudo systemctl daemon-reload
+          systemctl show -p DropInPaths wirefan
+      - name: Run it under load, on the directory provision.sh makes and on none
+        run: |
+          admin=http://127.0.0.1:6060
+          # Retries, because systemctl returns before wirefan listens.
+          request() { curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$@"; }
+          expect() {
+            echo "$1: $2"
+            [ "$2" = "$3" ] || { echo "$1 should be $3" >&2; exit 1; }
+          }
+          try_unit() {
+            sudo systemctl start wirefan
+            request http://127.0.0.1:8080/v1/health
+            echo
+            expect "state directory" "$(stat -c '%U:%G %a' /var/lib/wirefan)" "wirefan:wirefan 700"
+            auth="Authorization: Bearer $(sudo cat /var/lib/wirefan/admin.token)"
+            key=$(request -H "$auth" -d '{"name":"ci"}' "$admin/v1/keys" | jq -re .id)
+            "$RUNNER_TEMP/loadtest" --addr=ws://127.0.0.1:8080 --key="$key" \
+              --conns=50 --channels=5 --rate=2 --dur=10s --rampup=1s
+            # It needs /proc/stat, which ProcSubset=pid would hide.
+            expect "start time metrics" "$(request "$admin/metrics" | grep -c '^process_start_time_seconds')" 1
+            expect "automatic restarts" "$(systemctl show -p NRestarts --value wirefan)" 0
+
+            sudo systemctl restart wirefan
+            echo "key is still listed after a restart:"
+            request -H "$auth" "$admin/v1/keys" | jq -e --arg key "$key" 'any(.[]; .id == $key)'
+            request -H "$auth" -X DELETE "$admin/v1/keys/$key"
+            sudo systemctl stop wirefan
+            expect "automatic restarts" "$(systemctl show -p NRestarts --value wirefan)" 0
+          }
+          sudo install -d -o wirefan -g wirefan -m 0700 /var/lib/wirefan
+          try_unit
+          sudo rm -r /var/lib/wirefan
+          try_unit
+          sudo journalctl --sync
+          log=$(sudo journalctl -u wirefan)
+          if grep 'status=31/SYS' <<< "$log"; then
+            echo "the filter blocked a system call" >&2
+            exit 1
+          fi
+      - name: Logs of a failed run
+        # For a blocked system call the kernel logs its number.
+        if: failure()
+        run: |
+          sudo journalctl -u wirefan
+          sudo journalctl -k | grep type=1326
+
   check:
     # The job the branch rules require. A skipped job counts as passed, so this
     # one always runs, and it fails unless every job above passed.
-    needs: [build, vuln, client-js, check-script]
+    needs: [build, vuln, client-js, check-script, systemd-unit]
     if: always()
     runs-on: ubuntu-latest
     steps:

@@ -28,22 +28,39 @@ RestartSec=5
 User=wirefan
 Group=wirefan
 
-# Hardening
+# Hardening. The systemd-unit job in .github/workflows/ci.yml runs wirefan
+# under this file, and docs/DEPLOY.md section 5 has its security score.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectHostname=yes
+ProtectClock=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectProc=invisible
 RestrictRealtime=yes
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+UMask=0077
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# A call the filter blocks fails. Without this line systemd kills the server
+# instead, which drops every connection.
+SystemCallErrorNumber=EPERM
+# Left out on purpose:
+# - ProcSubset=pid hides /proc/sys/net/core/somaxconn, so Go's listen backlog
+#   would drop to 128, and /proc/stat, which process_start_time_seconds needs.
+# - TasksMax=: Go aborts if it cannot start a thread. systemd's default stays.
+# - LimitNOFILE=: Go raises this limit itself at startup.
 
 # wirefan makes no outbound connections of its own. Keep it off the cloud
 # metadata endpoint, so code execution in it cannot fetch the VM's
@@ -52,8 +69,11 @@ IPAddressDeny=169.254.169.254
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 
-# Persistent volume for sqlite db (operator must create this dir + chown to wirefan)
-ReadWritePaths=/var/lib/wirefan
+# systemd creates /var/lib/wirefan if it is missing, owned by User=, and keeps
+# it writable under ProtectSystem=strict. The mode is set because systemd's
+# default, 0755, would open an existing 0700 directory to every local user.
+StateDirectory=wirefan
+StateDirectoryMode=0700
 WorkingDirectory=/var/lib/wirefan
 
 [Install]

@@ -35,6 +35,15 @@ exactly what that covers.
   and fails unless the release directory holds exactly those two files, so
   no other artifact from the same run can be added to a release or be
   covered by `SHA256SUMS`.
+- `deploy/wirefan.service` runs wirefan in a tighter sandbox: no
+  capabilities, only IPv4 and IPv6 sockets, a system call filter, and no
+  view of other users' processes. `systemd-analyze security` rates it 1.3
+  instead of 5.8, where lower is better. systemd now also creates
+  `/var/lib/wirefan` if it is missing. A server that is already set up keeps
+  its old unit until `provision.sh` runs on it again, which also rewrites
+  the Caddyfile and saves the previous one as `.bak`. See `docs/DEPLOY.md`,
+  step 5. An `--admin-addr` that names its interface, such as
+  `[fe80::1%wg0]:6060`, then needs a drop-in, which step 9 has.
 
 ### Added
 
