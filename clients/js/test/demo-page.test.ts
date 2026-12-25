@@ -151,6 +151,18 @@ describe.skipIf(!enabled)("demo page in Chrome", { timeout: 180_000 }, () => {
     await shows(page, "#overlayTitle", "This demo link's key is no longer valid");
   });
 
+  it("keeps the status in the header off the name on a narrow phone", async () => {
+    const page = await visit("nope");
+    await page.setViewportSize({ width: 320, height: 640 });
+    // The longest label there is, and Reconnecting has as many letters.
+    await shows(page, "#statusText", "Key rejected");
+    const free = await page.evaluate(() => {
+      const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+      return box("#status").left - box(".brand-name").right;
+    });
+    expect(free).toBeGreaterThan(0);
+  });
+
   it("gives the server's reason once when the key may not use the channel", async () => {
     const { id } = await server.createKey("other channels", { channel_prefixes: ["other-"] });
     const page = await visit(id);

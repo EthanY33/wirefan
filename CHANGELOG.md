@@ -327,6 +327,9 @@ exactly what that covers.
 - When the limit on connections per address keeps a visitor out of the demo
   page, the page still says so after it stops trying. It used to change to
   "Could not reach the server" after about 50 seconds.
+- On a phone 320 px wide, the status in the header of the demo page no longer
+  covers the end of the name while it says "Connecting", "Reconnecting" or
+  "Key rejected".
 - The load generator (`cmd/loadtest`) could lose latency samples in a large
   run without saying so, and it skipped the publishes that came due while a
   write was blocked. It now counts every sample, and it sends those publishes
