@@ -118,7 +118,7 @@ const client = new WirefanClient({ url, key, webSocket: WebSocket });
 npm test
 ```
 
-Unit tests run against a scripted in-memory fake WebSocket (deterministic reconnect/backoff coverage). The integration suite boots the real Go server and is skipped, with a visible notice, unless a `wirefan` binary exists at the repo root (or `WIREFAN_BIN` points to one):
+This type-checks `src` and `test` first, then runs the tests. Unit tests run against a scripted in-memory fake WebSocket (deterministic reconnect/backoff coverage). The integration suite boots the real Go server and is skipped, with a visible notice, unless a `wirefan` binary exists at the repo root (or `WIREFAN_BIN` points to one):
 
 ```sh
 go build -o wirefan.exe ./cmd/wirefan   # repo root

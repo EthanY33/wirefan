@@ -7,6 +7,7 @@
 /clients/js/test/               @EthanY33
 /clients/js/package.json        @EthanY33
 /clients/js/tsconfig.json       @EthanY33
+/clients/js/tsconfig.test.json  @EthanY33
 /clients/js/vitest.config.ts    @EthanY33
 /REVIEW.md                      @EthanY33
 
