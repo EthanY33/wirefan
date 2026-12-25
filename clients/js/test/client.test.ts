@@ -54,6 +54,18 @@ describe("construction", () => {
   });
 });
 
+describe("types", () => {
+  it("accepts the platform's own WebSocket, and a subclass of it, as webSocket", () => {
+    // npm test compiles this file first, and that is what checks it.
+    class Tap extends WebSocket {}
+    for (const webSocket of [WebSocket, Tap]) {
+      const c = new WirefanClient({ url: "ws://localhost:8080", key: "k1", webSocket });
+      expect(c.state).toBe("idle");
+      c.close();
+    }
+  });
+});
+
 describe("connect lifecycle", () => {
   it("resolves connect() on the connected frame, not on socket open", async () => {
     const h = new FakeWSHarness();
