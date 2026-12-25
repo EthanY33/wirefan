@@ -321,6 +321,9 @@ exactly what that covers.
   `maxAttempts: undefined` closed the client for good after its first failed
   dial, and with an undefined delay it dialed a server that was down again and
   again without a pause.
+- JavaScript client: in a TypeScript app with `strict` on, the `webSocket`
+  option now takes the browser's `WebSocket` and the class of the `ws`
+  package. Both worked when the app ran, but did not compile.
 - JavaScript client with the `ws` package as `webSocket`: calling `close()`
   while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
   ended the whole Node process with an unhandled `error` event. The client

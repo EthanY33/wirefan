@@ -163,14 +163,20 @@ export class ConfigurationError extends Error {
 // WebSocket abstraction (injectable so Node, browsers, and tests all work)
 // ---------------------------------------------------------------------------
 
+/**
+ * The part of a WebSocket the client uses. The platform's own class fits, and
+ * so does the one of the `ws` package. Their handlers take event types of
+ * their own, which TypeScript accepts here only while these say `any`. The
+ * client reads `data` from a message, and `code` and `reason` from a close.
+ */
 export interface WebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
-  onopen: ((ev?: unknown) => void) | null;
-  onmessage: ((ev: { data: unknown }) => void) | null;
-  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
-  onerror: ((ev?: unknown) => void) | null;
+  onopen: ((ev?: any) => void) | null;
+  onmessage: ((ev: any) => void) | null;
+  onclose: ((ev: any) => void) | null;
+  onerror: ((ev?: any) => void) | null;
 }
 
 export type WebSocketConstructor = new (url: string) => WebSocketLike;
@@ -778,8 +784,8 @@ export class WirefanClient {
       return;
     }
     this.#ws = ws;
-    ws.onmessage = (ev) => this.#onMessage(ev.data);
-    ws.onclose = (ev) => {
+    ws.onmessage = (ev: { data: unknown }) => this.#onMessage(ev.data);
+    ws.onclose = (ev: { code?: number; reason?: string }) => {
       if (this.#ws !== ws) return;
       this.#onDrop(ev.code, ev.reason);
     };
