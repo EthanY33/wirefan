@@ -1326,13 +1326,12 @@ export class WirefanClient {
           rec.holders.delete(holder);
           // Forget only this call's own record. If it was already dropped,
           // a record now under the name belongs to a later subscribe().
-          if (
-            this.#channels.get(channel) === rec &&
-            !rec.confirmed &&
-            rec.holders.size === 0
-          ) {
+          if (this.#channels.get(channel) === rec && rec.holders.size === 0) {
             this.#cancelRetry(rec);
             this.#channels.delete(channel);
+            // This attempt failed, but one from before the app last let go of
+            // the channel can have got it, and the server then holds it.
+            if (rec.confirmed) this.#sendRaw({ type: "unsubscribe", channel });
           }
           // The server refused the channel on a newer connection before this
           // cut-short attempt failed, so there was nothing left to adopt.
@@ -1477,19 +1476,23 @@ export class WirefanClient {
    */
   #authorizeBounded(ctx: AuthorizeContext, epoch: number): Promise<string> {
     return new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        // A deadline that expires after the connection changed says nothing
-        // about the current one: the drop is what ended this attempt, just
-        // as when a stale call returns its token late (#sendSubscribe).
+      const fail = (err: unknown): void => {
+        // A call that fails, or a deadline that expires, after the connection
+        // changed says nothing about the current one: the drop is what ended
+        // this attempt, just as when a stale call returns its token late
+        // (#sendSubscribe).
         reject(
           this.#state === "connected" && this.#epoch === epoch
-            ? new AuthorizeTimeoutError(ctx.channel, this.#authorizeTimeoutMs)
+            ? err
             : new ConnectionClosedError("connection dropped while authorizing"),
         );
+      };
+      const timer = setTimeout(() => {
+        fail(new AuthorizeTimeoutError(ctx.channel, this.#authorizeTimeoutMs));
       }, this.#authorizeTimeoutMs);
       // The async wrapper turns a synchronous throw into a rejection.
       (async () => this.#authorize!(ctx))()
-        .then(resolve, reject)
+        .then(resolve, fail)
         .finally(() => clearTimeout(timer));
     });
   }

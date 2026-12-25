@@ -1670,6 +1670,98 @@ describe("resubscribe failures", () => {
     c.close();
   });
 
+  it("lets a subscribe() adopt the resubscribe when its authorize() call fails after a reconnect", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const { authorize, held } = heldAuthorize(0);
+    const c = makeClient(h, { authorize });
+    const errors: Error[] = [];
+    c.on("error", (e) => errors.push(e));
+    const resub: string[][] = [];
+    c.on("resubscribed", (r) => resub.push(r.channels));
+    await c.connect();
+    const got: unknown[] = [];
+    const outcome = c.subscribe("private-room", (ev) => got.push(ev.data)).then(
+      (s) => s,
+      (e: unknown) => e,
+    );
+    h.sockets[0]!.serverClose(1006, "blip");
+    await until(() => held.length === 2, "authorize re-invoked after reconnect");
+    held[1]!.resolve("tok-for-SID1");
+    await until(() => resub.length === 1, "resubscribed event");
+
+    // Only now does the first call fail. That says nothing about the new
+    // connection, on which the channel is already back.
+    held[0]!.reject(new TypeError("Failed to fetch"));
+    expect(await outcome).toMatchObject({ channel: "private-room", active: true });
+    expect(errors).toEqual([]);
+    h.sockets[1]!.serverSend({ type: "event", channel: "private-room", data: "hi", id: "e" });
+    expect(got).toEqual(["hi"]);
+    c.close();
+  });
+
+  it("rejects with ConnectionClosedError when authorize() fails before the client is back", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => (i === 0 ? autoAccept(ws, "SID0") : undefined);
+    const { authorize, held } = heldAuthorize(0);
+    const c = makeClient(h, { authorize });
+    await c.connect();
+    const outcome = c.subscribe("private-room").catch((e: unknown) => e);
+    h.sockets[0]!.serverClose(1006, "blip");
+    held[0]!.reject(new TypeError("Failed to fetch"));
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+    c.close();
+  });
+
+  it("reports no authorize() failure once it is closed", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const { authorize, held } = heldAuthorize(1);
+    const c = makeClient(h, { authorize });
+    await c.connect();
+    await c.subscribe("private-room");
+    const seen: string[] = [];
+    for (const name of ["error", "closed"] as const) c.on(name, () => seen.push(name));
+    h.sockets[0]!.serverClose(1006, "blip");
+    await until(() => held.length === 1, "authorize for the resubscribe");
+
+    c.close();
+    held[0]!.reject(new TypeError("Failed to fetch"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toEqual(["closed"]);
+  });
+
+  it("gives back a channel that an older attempt got when the only subscribe() to it fails", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const { authorize, held } = heldAuthorize(1);
+    const c = makeClient(h, { authorize });
+    await c.connect();
+    const first = await c.subscribe("private-room");
+    h.sockets[0]!.serverClose(1006, "blip");
+    await until(() => held.length === 1, "authorize for the resubscribe");
+
+    // The app lets go of the channel and takes it again while the token for
+    // the resubscribe is on its way. That one then gets the channel.
+    await first.unsubscribe();
+    const outcome = c.subscribe("private-room").catch((e: unknown) => e);
+    held[0]!.resolve("tok-for-SID1");
+    await until(() => subscribesOn(h, 1).length === 1, "the resubscribe");
+    await new Promise((r) => setTimeout(r, 5)); // its ack
+    const own = new Error("no session");
+    held[1]!.reject(own);
+    expect(await outcome).toBe(own);
+
+    // Nobody holds the channel now, so neither may the server, and the next
+    // connection must not bring it back.
+    expect(h.sockets[1]!.lastFrame()).toEqual({ type: "unsubscribe", channel: "private-room" });
+    h.sockets[1]!.serverClose(1006, "blip again");
+    await until(() => h.sockets.length === 3 && c.state === "connected", "third connection");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(held).toHaveLength(2);
+    c.close();
+  });
+
   it("reports no authorize() timeout for a resubscribe whose connection has already dropped", async () => {
     const h = new FakeWSHarness();
     h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);

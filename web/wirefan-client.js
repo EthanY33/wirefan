@@ -411,11 +411,13 @@ export class WirefanClient {
                     rec.holders.delete(holder);
                     // Forget only this call's own record. If it was already dropped,
                     // a record now under the name belongs to a later subscribe().
-                    if (__classPrivateFieldGet(this, _WirefanClient_channels, "f").get(channel) === rec &&
-                        !rec.confirmed &&
-                        rec.holders.size === 0) {
+                    if (__classPrivateFieldGet(this, _WirefanClient_channels, "f").get(channel) === rec && rec.holders.size === 0) {
                         __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_cancelRetry).call(this, rec);
                         __classPrivateFieldGet(this, _WirefanClient_channels, "f").delete(channel);
+                        // This attempt failed, but one from before the app last let go of
+                        // the channel can have got it, and the server then holds it.
+                        if (rec.confirmed)
+                            __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendRaw).call(this, { type: "unsubscribe", channel });
                     }
                     // The server refused the channel on a newer connection before this
                     // cut-short attempt failed, so there was nothing left to adopt.
@@ -1026,17 +1028,21 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
     await __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendOp).call(this, "subscribe", channel, frame, rec);
 }, _WirefanClient_authorizeBounded = function _WirefanClient_authorizeBounded(ctx, epoch) {
     return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            // A deadline that expires after the connection changed says nothing
-            // about the current one: the drop is what ended this attempt, just
-            // as when a stale call returns its token late (#sendSubscribe).
+        const fail = (err) => {
+            // A call that fails, or a deadline that expires, after the connection
+            // changed says nothing about the current one: the drop is what ended
+            // this attempt, just as when a stale call returns its token late
+            // (#sendSubscribe).
             reject(__classPrivateFieldGet(this, _WirefanClient_state, "f") === "connected" && __classPrivateFieldGet(this, _WirefanClient_epoch, "f") === epoch
-                ? new AuthorizeTimeoutError(ctx.channel, __classPrivateFieldGet(this, _WirefanClient_authorizeTimeoutMs, "f"))
+                ? err
                 : new ConnectionClosedError("connection dropped while authorizing"));
+        };
+        const timer = setTimeout(() => {
+            fail(new AuthorizeTimeoutError(ctx.channel, __classPrivateFieldGet(this, _WirefanClient_authorizeTimeoutMs, "f")));
         }, __classPrivateFieldGet(this, _WirefanClient_authorizeTimeoutMs, "f"));
         // The async wrapper turns a synchronous throw into a rejection.
         (async () => __classPrivateFieldGet(this, _WirefanClient_authorize, "f").call(this, ctx))()
-            .then(resolve, reject)
+            .then(resolve, fail)
             .finally(() => clearTimeout(timer));
     });
 }, _WirefanClient_sendOp = function _WirefanClient_sendOp(kind, channel, frame, rec = null) {
