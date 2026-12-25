@@ -280,9 +280,18 @@ export class WirefanClient {
         // Browsers refuse to run the global one as a method of anything else.
         __classPrivateFieldSet(this, _WirefanClient_fetch, options.fetch ??
             (options.webSocket ? false : (url, init) => globalThis.fetch(url, init)), "f");
-        __classPrivateFieldSet(this, _WirefanClient_reconnect, options.reconnect === false
+        // One by one, because with a spread a value that is there but undefined
+        // would replace the default.
+        const r = options.reconnect ?? {};
+        __classPrivateFieldSet(this, _WirefanClient_reconnect, r === false
             ? false
-            : { ...DEFAULT_RECONNECT, ...(options.reconnect ?? {}) }, "f");
+            : {
+                initialDelayMs: r.initialDelayMs ?? DEFAULT_RECONNECT.initialDelayMs,
+                maxDelayMs: r.maxDelayMs ?? DEFAULT_RECONNECT.maxDelayMs,
+                multiplier: r.multiplier ?? DEFAULT_RECONNECT.multiplier,
+                jitter: r.jitter ?? DEFAULT_RECONNECT.jitter,
+                maxAttempts: r.maxAttempts ?? DEFAULT_RECONNECT.maxAttempts,
+            }, "f");
         __classPrivateFieldSet(this, _WirefanClient_eventTarget, options.eventTarget ?? globalEventTarget(), "f");
         __classPrivateFieldSet(this, _WirefanClient_ackTimeoutMs, options.ackTimeoutMs ?? 10000, "f");
         __classPrivateFieldSet(this, _WirefanClient_authorizeTimeoutMs, options.authorizeTimeoutMs ?? __classPrivateFieldGet(this, _WirefanClient_ackTimeoutMs, "f"), "f");
