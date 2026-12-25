@@ -39,7 +39,7 @@ not run Redis or pay for a hosted pub/sub service.
 |---|---|
 | **Protocol** | JSON over WebSocket, one object per frame, versioned `v1` ([spec](docs/PROTOCOL.md)) |
 | **Auth** | API key per app; HMAC-SHA256 subscribe tokens bound to one connection and one channel, five-minute expiry, replay-protected |
-| **Delivery** | FIFO per subscriber; a subscriber that cannot keep up is disconnected instead of stalling the channel |
+| **Delivery** | FIFO per subscriber; a subscriber that cannot keep up never stalls the channel. By default it is disconnected, and with a drop policy it misses messages instead |
 | **Operations** | Prometheus metrics and pprof on a loopback admin listener, graceful drain, checksum-verified upgrades that roll back on a failed health check |
 | **Footprint** | One binary for linux/amd64 and linux/arm64; API keys in an embedded SQLite file |
 | **Stability** | [SemVer from 1.0](docs/COMPATIBILITY.md): protocol, HTTP API, flags and metric names are stable across 1.x |
@@ -337,8 +337,9 @@ the egress controls in [Appendix D](docs/DEPLOY.md#appendix-d-a-public-demo).
 - **No per-channel broadcast lock.** Broadcast snapshots subscribers and
   releases the lock before sending, so concurrent publishes to one channel
   are not serialized behind each other's send loops. (A slow subscriber
-  never blocks a send either way: a full buffer disconnects it.) The cost
-  is that there is no total order across subscribers, only per subscriber.
+  never blocks a send either way. By default a full buffer disconnects it,
+  and with a drop policy it misses messages instead.) The cost is that there
+  is no total order across subscribers, only per subscriber.
 - **A signing secret that never leaves the process.** It is generated at
   boot and held in memory, so there is no key material on disk to steal and
   a restart invalidates every outstanding token. Tokens are bound to one
