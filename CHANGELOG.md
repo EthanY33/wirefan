@@ -132,6 +132,12 @@ exactly what that covers.
 
 ### Fixed
 
+- The nightly backup in `docs/DEPLOY.md` section 8 copied the same old file
+  every night, because only the copy was scheduled and not the snapshot it
+  copies. Restoring that file would lose newer API keys and make revoked ones
+  valid again. The job there now takes a new snapshot on every run and fails
+  when the snapshot fails. If you set up the old one, replace it, and delete
+  `/tmp/wirefan-snapshot.db` on the server, which every user there can read.
 - Binary WebSocket data frames are no longer treated as protocol JSON.
   `readPump` now answers them with `{"type":"error","code":"BAD_FRAME",
   "message":"binary frames are not supported"}` and does not call

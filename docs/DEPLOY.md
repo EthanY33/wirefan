@@ -474,21 +474,41 @@ for reference.
 Two files matter, both in `/var/lib/wirefan`: `wirefan.db` (SQLite, the
 API keys) and `admin.token`. Everything else is rebuilt from `deploy/`.
 
-Take a consistent snapshot of the db with SQLite's online backup (safe
-while wirefan is running):
+SQLite's online backup takes a consistent snapshot of the db and is safe
+while wirefan is running. It needs the `sqlite3` package on the server:
 
 ```bash
 sudo apt-get install -y sqlite3
-sudo sqlite3 /var/lib/wirefan/wirefan.db ".backup /tmp/wirefan-snapshot.db"
 ```
 
-Pull snapshots to a backup machine on a cron:
+A snapshot on the server's own disk is lost with the server, so let
+another machine take one every night. Save this on that machine as
+`~/wirefan-backup.sh`:
 
 ```bash
-# on the backup machine
-rsync -avz -e "ssh -i ~/.ssh/wirefan_vps" \
-    ubuntu@<public-ip>:/tmp/wirefan-snapshot.db \
-    ./backups/wirefan-$(date +%Y%m%d).db
+#!/bin/sh
+set -eu
+umask 077
+mkdir -p ~/wirefan-backups
+cd ~/wirefan-backups
+ssh -i ~/.ssh/wirefan_vps ubuntu@<public-ip> '
+    sudo rm -f /var/lib/wirefan/backup.db &&
+    sudo sqlite3 /var/lib/wirefan/wirefan.db ".backup /var/lib/wirefan/backup.db" &&
+    sudo cat /var/lib/wirefan/backup.db' > incomplete.db
+mv incomplete.db "wirefan-$(date +%Y%m%d).db"
+```
+
+Each run takes a new snapshot and copies that one. If a step fails, the
+job fails, and the files from earlier nights stay as they are. On the
+server the snapshot stays in `/var/lib/wirefan`, where other users cannot
+read it.
+
+Run it once by hand with `sh ~/wirefan-backup.sh`. It has to finish
+without asking for a password, for `sudo` on the server too. Then schedule
+it with `crontab -e`:
+
+```
+0 3 * * * sh ~/wirefan-backup.sh
 ```
 
 Restore (also the full-host-loss story: provision a fresh box via steps
@@ -496,7 +516,7 @@ Restore (also the full-host-loss story: provision a fresh box via steps
 
 ```bash
 # on the backup machine
-scp -i ~/.ssh/wirefan_vps ./backups/wirefan-20260801.db ubuntu@<public-ip>:
+scp -i ~/.ssh/wirefan_vps ~/wirefan-backups/wirefan-20260801.db ubuntu@<public-ip>:
 ```
 
 Then swap it in:
@@ -515,6 +535,11 @@ curl -fsS https://wirefan.example.com/v1/health
 The `rm -f` of the `-wal`/`-shm` sidecars matters: the database runs in
 WAL mode, and sidecars left over from the replaced database would be
 replayed on top of the restored file.
+
+A restore puts the keys back to the moment of the snapshot. Every API key
+minted since then is lost (its clients get `401` until you mint a
+replacement), and every key revoked since then is valid again, so revoke
+those once more (step 6).
 
 Back up `admin.token` once (or set `WIREFAN_ADMIN_TOKEN` in
 `/etc/wirefan/env` and treat that file as the secret to manage). If you
