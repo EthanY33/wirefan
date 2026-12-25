@@ -52,6 +52,15 @@ exactly what that covers.
 
 ### Added
 
+- `POST /v1/keys/{id}/rotate` gives an API key a new secret. Its id, the open
+  connections and the tokens already signed stay as they are, so only your app
+  server needs the new secret. Before, the only way to stop a leaked secret was
+  to revoke the key, which disconnected every visitor and meant a new id in the
+  web page. The old secret works for another 24 hours, or for as long as
+  `?grace=` says. After a leak use `?grace=0`, which stops it at once.
+  `GET /v1/keys` shows `previous_valid_until` while an old secret still works.
+  "Replace the secret of a key" in section 6 of `docs/DEPLOY.md` has the steps
+  for a planned change and for a leak.
 - An API key can be limited when it is created. `POST /v1/keys` takes
   `scopes`, with `"publish": false` for a key that may only listen and
   `"channel_prefixes"` for one that may use only some channels. Before, any
@@ -128,8 +137,9 @@ exactly what that covers.
   refused, but `/v1/health` still answers `200`. `/v1/health` itself has not
   changed.
 - The log now records API key changes and failed admin logins: one line for
-  each key created (`key.create`) or revoked (`key.revoke`), and a warning
-  for each request without the right admin token (`admin.auth_failed`).
+  each key created (`key.create`), given a new secret (`key.rotate`) or revoked
+  (`key.revoke`), and a warning for each request without the right admin token
+  (`admin.auth_failed`).
   Each carries `audit=true` and the caller's address, never a secret or a
   token. `docs/DEPLOY.md` section 10 lists the fields and how to filter for
   them.

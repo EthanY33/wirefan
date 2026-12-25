@@ -177,8 +177,8 @@ func request(c *websocket.Conn, msg string) error {
 	return c.Write(context.Background(), websocket.MessageText, []byte(msg))
 }
 
-// subscribe opens a socket and subscribes it to channels.
-func (r *publishRig) subscribe(t *testing.T, channels ...string) *websocket.Conn {
+// connect opens a socket.
+func (r *publishRig) connect(t *testing.T) (c *websocket.Conn, socketID string) {
 	t.Helper()
 	url := strings.Replace(r.web.URL, "http", "ws", 1) + "/v1/connect?key=" + r.keyID
 	c, _, err := websocket.Dial(context.Background(), url, nil)
@@ -187,11 +187,18 @@ func (r *publishRig) subscribe(t *testing.T, channels ...string) *websocket.Conn
 	}
 	t.Cleanup(func() { _ = c.CloseNow() })
 	c.SetReadLimit(4 << 20)
-	hello := nextFrame(t, c)
+	return c, nextFrame(t, c).SocketID
+}
+
+// subscribe opens a socket and subscribes it to channels.
+func (r *publishRig) subscribe(t *testing.T, channels ...string) *websocket.Conn {
+	t.Helper()
+	c, socketID := r.connect(t)
 	for _, channel := range channels {
 		var token string
 		if conn.ChannelRequiresAuth(channel) {
-			token, err = auth.SignToken(r.deps.SigningSecret, hello.SocketID, channel, time.Now().Add(time.Minute))
+			var err error
+			token, err = auth.SignToken(r.deps.SigningSecret, socketID, channel, time.Now().Add(time.Minute))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -500,6 +500,7 @@ type Store interface {
     LookupKey(ctx context.Context, id string) (Key, error)
     ListKeys(ctx context.Context) ([]Key, error)
     RevokeKey(ctx context.Context, id string) error
+    RotateSecret(ctx context.Context, id, newHash string, prevUntil *time.Time) (Key, error)
     Probe(ctx context.Context) error
     Close() error
 }
@@ -575,6 +576,30 @@ to guess it. So key ids come from `crypto/rand` (`newKeyID` in
 `internal/store/store.go`), and not from `ulid.Make`, which draws on `math/rand`
 seeded with the start time. It makes the socket and event ids that every client
 sees, and a few of those are enough to work out the ids made around them.
+
+**Replacing the secret.** Browsers never have the secret of a key, but a
+leaked one could only be stopped by revoking the key, which disconnects every
+visitor and forces a new id into the web page. `POST /v1/keys/{id}/rotate`
+replaces the secret alone (PROTOCOL.md §13.3). The row keeps the hash of the
+old one and the time when it stops working, and `checkSecret` in
+`internal/server/rest.go` accepts both until then.
+
+- At most two secrets work. A second rotate stops the oldest at once, so a key
+  does not collect secrets that nobody keeps track of.
+- The default of 24 hours is for a planned change. It would leave a leaked
+  secret working for a day, so the runbook uses `grace=0` for that, and a
+  mistake in the query is a 400 and never the default.
+- A rotate closes no socket. A token does not say with whose secret it was
+  signed, so the server cannot tell which subscriptions a leaked secret is
+  behind. A restart ends all of them, and voids the tokens as well
+  (DEPLOY.md §6).
+- A revoked key gets a 409, because a new secret would not bring it back. The
+  store replaces the secret in one `UPDATE` that leaves out revoked keys, so a
+  revoke at the same moment wins. The hashes of a revoked key stay in its row,
+  as `checkSecret` refuses the key before it looks at them.
+- The id stays, and with it what anybody can do who knows only that. If the id
+  of an app server's key leaked too and was not public before, the answer is a
+  new key.
 
 **Publishing with the secret.** `POST /v1/publish` is for a backend that
 only sends. On a WebSocket it has to subscribe to a channel before it can
@@ -657,10 +682,10 @@ Two designs were on the table for the HMAC source:
 
 Option (b) wins for three reasons:
 
-1. **Key rotation independence.** Rotating an API key does not
-   invalidate every outstanding HMAC token in the wild. Tokens are
-   already short-lived (5 min); their signing key has its own
-   lifetime.
+1. **Key rotation independence.** Replacing the secret of an API key
+   (§5.1) does not invalidate every outstanding HMAC token in the
+   wild. Tokens are already short-lived (5 min); their signing key has
+   its own lifetime.
 2. **Leaks stay revocable.** The signing secret never leaves the
    process, so the only credential outside wirefan that can produce
    tokens is an app server's API secret, and it does so only through
@@ -670,9 +695,10 @@ Option (b) wins for three reasons:
    so the attacker can open a socket with any unrevoked `key_id` (those
    that browsers use are public, §5.1) and sign tokens for it on any
    `private-` or `presence-` channel the leaked key may use, or publish
-   there over HTTP. The difference is that revoking the leaked key stops
-   both at once (§5.1), and tokens already signed expire within 5 min,
-   while the signing secret changes only on restart.
+   there over HTTP. The difference is that replacing the leaked secret
+   with `grace=0`, or revoking the key, stops both at once (§5.1), and
+   tokens already signed expire within 5 min, while the signing secret
+   changes only on restart.
 3. **No client confusion.** The browser never sees the signing
    secret. It lives only inside wirefan, generated at startup
    (`cmd/wirefan/main.go: run`); the operator's app server holds only
@@ -795,8 +821,8 @@ The upgrade contract:
   `-wal`/`-shm` to `<file>.prev` as one set, and an automatic rollback
   restores that set before reinstalling `wirefan.prev`. A manual
   rollback after an upgrade that migrated the schema has to restore
-  the `.prev` set by hand, which loses keys minted since the upgrade
-  and un-revokes keys revoked since.
+  the `.prev` set by hand, which loses keys minted since the upgrade,
+  un-revokes keys revoked since and brings back secrets replaced since.
 - **Migrations are append-only.** Shipped migrations are never edited
   or reordered; new schema changes get the next version number, and
   the runner rejects a list whose versions are not contiguous from 1,
@@ -804,10 +830,12 @@ The upgrade contract:
   silently never running.
 
 After the baseline, version 2 adds the `scopes` column (§5.1). Keys that
-are already in the table get NULL there, which means full access. The
-runner's multi-step ordering, crash rollback, and resume behavior are
-covered by tests in `internal/store/migrate_test.go`, and so is the upgrade
-from every earlier version.
+are already in the table get NULL there, which means full access. Version 3
+adds `secret_hash_prev` and `prev_expires_at` for the old secret of a key
+that got a new one (§5.1). Both are NULL in every other key. The runner's
+multi-step ordering, crash rollback, and resume behavior are covered by
+tests in `internal/store/migrate_test.go`, and so is the upgrade from every
+earlier version.
 
 ### Backup and check
 
@@ -1140,8 +1168,9 @@ Three layers: Prometheus metrics, slog logs, and pprof.
   the level and `--log-format=json` installs a JSON handler
   (`cmd/wirefan/main.go: setupLogging`). Text keeps Go's own default
   handler, so its lines look the way they did in 1.0. The admin routes
-  write one `audit=true` line for each key created or revoked and each
-  request without the right admin token, and never a secret or a token
+  write one `audit=true` line for each key created, given a new secret
+  or revoked, and for each request without the right admin token, and
+  never a secret or a token
   (`internal/server/rest.go: audit`, events in DEPLOY.md §10).
   Credentials refused on the public listener are not logged, because
   anybody can send those: refused upgrades are counted by reason

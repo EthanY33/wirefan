@@ -10,15 +10,22 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-var ErrKeyNotFound = errors.New("key not found")
+var (
+	ErrKeyNotFound = errors.New("key not found")
+	ErrKeyRevoked  = errors.New("key is revoked")
+)
 
 type Key struct {
 	ID         string
 	Name       string
 	SecretHash string
-	Scopes     *auth.Scopes // what the key may do, nil for everything
-	CreatedAt  time.Time
-	RevokedAt  *time.Time
+	// The secret the key had before the last RotateSecret, and when it stops
+	// working. Both are unset if it stopped with the rotate.
+	PrevSecretHash string
+	PrevExpiresAt  *time.Time
+	Scopes         *auth.Scopes // what the key may do, nil for everything
+	CreatedAt      time.Time
+	RevokedAt      *time.Time
 }
 
 type Store interface {
@@ -28,6 +35,11 @@ type Store interface {
 	LookupKey(ctx context.Context, id string) (Key, error)
 	ListKeys(ctx context.Context) ([]Key, error)
 	RevokeKey(ctx context.Context, id string) error
+	// RotateSecret gives a key a new secret and returns the key. The secret it
+	// had becomes the previous one until prevUntil, or is dropped if that is nil.
+	// A previous secret from an earlier rotate is dropped either way. It fails
+	// with ErrKeyRevoked for a revoked key.
+	RotateSecret(ctx context.Context, id, newHash string, prevUntil *time.Time) (Key, error)
 	// Probe reads one key, if there is one, and says whether that worked.
 	Probe(ctx context.Context) error
 	Close() error

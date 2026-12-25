@@ -41,7 +41,8 @@ release, with a published schedule for retiring `v1`.
 ### HTTP API
 
 - Paths, methods and authentication schemes of `/v1/health`, `/v1/ready`,
-  `/v1/auth/sign`, `/v1/publish` and `/v1/keys`.
+  `/v1/auth/sign`, `/v1/publish`, `/v1/keys`, `/v1/keys/{id}` and
+  `/v1/keys/{id}/rotate`.
 - Status codes and JSON field names of their responses. Minor releases may
   add response fields.
 - What the `scopes` of an API key allow (`PROTOCOL.md` §13.2). An upgrade

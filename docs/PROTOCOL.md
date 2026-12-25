@@ -133,8 +133,9 @@ The browser can then have a key that may only listen (§13.2).
 `POST /v1/auth/sign` is on the public listener. It takes
 `Authorization: Bearer <id>:<secret>`; the `Bearer ` prefix (exactly that
 case and one space) is optional, and a bare `<id>:<secret>` is accepted
-too. The body is `{"socket_id": "...", "channel": "..."}`. The handler
-answers:
+too. For some time after a key got a new secret, its old one is accepted as
+well (§13.3). The body is `{"socket_id": "...", "channel": "..."}`. The
+handler answers:
 
 | HTTP | Body                                            | When                                   |
 | ---- | ----------------------------------------------- | -------------------------------------- |
@@ -637,8 +638,9 @@ Admin listener:
 | Method | Path                  | Auth                          | Purpose                                |
 | ------ | --------------------- | ----------------------------- | -------------------------------------- |
 | POST   | `/v1/keys`            | `Bearer <admin_token>`        | Create API key. Body: `{"name": "..."}` (non-empty), with an optional `scopes` that limits what the key may do (§13.2). Unknown fields are refused with 400. Returns 201 `{id, name, secret}` (secret shown once). |
-| GET    | `/v1/keys`            | `Bearer <admin_token>`        | List keys: `id`, `name`, `created_at`, `scopes` for a key that has some, and `revoked_at` once revoked. No secrets. |
+| GET    | `/v1/keys`            | `Bearer <admin_token>`        | List keys: `id`, `name`, `created_at`, `scopes` for a key that has some, `previous_valid_until` while an old secret still works (§13.3), and `revoked_at` once revoked. No secrets. |
 | DELETE | `/v1/keys/{id}`       | `Bearer <admin_token>`        | Revoke a key: 204, or 404 for an unknown id. See below. |
+| POST   | `/v1/keys/{id}/rotate` | `Bearer <admin_token>`       | Give a key a new secret. Returns 201 `{id, name, secret, previous_valid_until}` (secret shown once). Status codes in §13.3. |
 | GET    | `/metrics`            | none (loopback-bound)         | Prometheus exposition.                 |
 | ANY    | `/debug/pprof/*`      | none (loopback-bound)         | Standard `net/http/pprof` endpoints.   |
 
@@ -741,6 +743,48 @@ Scopes limit a key and not a channel. Channel names are server-wide (§6), so
 whoever knows the id of another key, one that may publish, can publish with it
 to every channel they can subscribe to. [`DEPLOY.md`](DEPLOY.md) section 6
 shows which keys a web page and its app server should have.
+
+### 13.3 Secret rotation
+
+`POST /v1/keys/{id}/rotate` gives a key a new secret:
+
+```
+POST /v1/keys/01.../rotate?grace=1h
+Authorization: Bearer <admin_token>
+
+201 Created
+
+{ "id": "01...", "name": "app", "secret": "<64 hex characters>",
+  "previous_valid_until": "2026-12-26T09:15:04.123Z" }
+```
+
+The rest of the key stays: its `id`, its scopes, the connections opened with it
+and the tokens already signed. Only the app server that has the secret needs the
+new one. Until `previous_valid_until`, `/v1/auth/sign` and `/v1/publish` accept
+the old secret as well. `grace` says how long that is:
+
+| Query                | The old secret works                       |
+| -------------------- | ------------------------------------------ |
+| none                 | for another 24 hours.                      |
+| `?grace=<duration>`  | for that long, at most `720h` (30 days). A duration is a number with the unit `s`, `m` or `h`, such as `30m`, or several of them, such as `1h30m`. |
+| `?grace=0`           | no longer. The answer has no `previous_valid_until`. |
+
+A key has at most two secrets that work. If it gets another new one before
+`previous_valid_until`, the oldest stops at once.
+
+| HTTP | Body                       | When                                   |
+| ---- | -------------------------- | -------------------------------------- |
+| 401  | `unauthorized`             | The admin token is missing or wrong.   |
+| 400  | `bad request: ` and the reason | `grace` is no duration from 0 to 720h, or the query has anything besides one `grace`. A mistake there never gets the 24 hours. |
+| 404  | `not found`                | There is no key with this `id`.        |
+| 409  | `key is revoked`           | The key is revoked, and stays so.      |
+| 201  | the JSON above             | Otherwise.                             |
+
+After any answer but 201, the key has the secrets that it had before.
+
+A rotate neither closes a connection nor voids a token, not even with
+`?grace=0`. [`DEPLOY.md`](DEPLOY.md) section 6 says what to do about those when
+a secret has leaked.
 
 ## 14. Versioning
 

@@ -75,7 +75,7 @@ func (s *sqliteStore) CreateScopedKey(ctx context.Context, name, secretHash stri
 }
 
 // keyColumns are the columns that scanKey reads, in its order.
-const keyColumns = `id,name,secret_hash,created_at,revoked_at,scopes`
+const keyColumns = `id,name,secret_hash,secret_hash_prev,prev_expires_at,created_at,revoked_at,scopes`
 
 // scanKey reads one row of keyColumns. Scopes it cannot read are an error, not
 // a key without any: the server then answers 503 for the key instead of giving
@@ -83,10 +83,15 @@ const keyColumns = `id,name,secret_hash,created_at,revoked_at,scopes`
 func scanKey(row interface{ Scan(dest ...any) error }) (Key, error) {
 	var k Key
 	var createdMs int64
-	var revokedMs sql.NullInt64
-	var scopesJSON sql.NullString
-	if err := row.Scan(&k.ID, &k.Name, &k.SecretHash, &createdMs, &revokedMs, &scopesJSON); err != nil {
+	var prevMs, revokedMs sql.NullInt64
+	var prevHash, scopesJSON sql.NullString
+	if err := row.Scan(&k.ID, &k.Name, &k.SecretHash, &prevHash, &prevMs, &createdMs, &revokedMs, &scopesJSON); err != nil {
 		return Key{}, err
+	}
+	k.PrevSecretHash = prevHash.String
+	if prevMs.Valid {
+		t := time.UnixMilli(prevMs.Int64).UTC()
+		k.PrevExpiresAt = &t
 	}
 	k.CreatedAt = time.UnixMilli(createdMs).UTC()
 	if revokedMs.Valid {
@@ -138,6 +143,30 @@ func (s *sqliteStore) RevokeKey(ctx context.Context, id string) error {
 		return ErrKeyNotFound
 	}
 	return nil
+}
+
+func (s *sqliteStore) RotateSecret(ctx context.Context, id, newHash string, prevUntil *time.Time) (Key, error) {
+	// Also stops at a row that cannot be read, while the old secret is still there.
+	if _, err := s.LookupKey(ctx, id); err != nil {
+		return Key{}, err
+	}
+	var prevMs any // NULL drops the old secret
+	if prevUntil != nil {
+		prevMs = prevUntil.UnixMilli()
+	}
+	// One statement, so that a revoke or another rotate at the same moment comes
+	// before it or after it. In SET, secret_hash is still the old one.
+	k, err := scanKey(s.db.QueryRowContext(ctx, `
+		UPDATE keys
+		SET secret_hash_prev = CASE WHEN ?1 IS NULL THEN NULL ELSE secret_hash END,
+		    prev_expires_at = ?1,
+		    secret_hash = ?2
+		WHERE id = ?3 AND revoked_at IS NULL
+		RETURNING `+keyColumns, prevMs, newHash, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Key{}, ErrKeyRevoked
+	}
+	return k, err
 }
 
 // Probe reads a column that is not in the index on ids. SQLite would take an id

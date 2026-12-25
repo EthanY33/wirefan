@@ -80,11 +80,10 @@ func (a auditRig) lines(t *testing.T) []map[string]any {
 	return lines
 }
 
-// TestAuditAdminEvents: creating or revoking an API key, the most sensitive
-// thing this server does, used to leave no trace, and neither did a wrong
-// admin token. Each now writes exactly one line that says what happened and
-// from which address. Nothing logged may hold a secret, the admin token or
-// what was presented in its place.
+// TestAuditAdminEvents: creating, rotating or revoking an API key, the most
+// sensitive thing this server does, writes exactly one line that says what
+// happened and from which address, and so does a wrong admin token. Nothing
+// logged may hold a secret, the admin token or what was presented in its place.
 func TestAuditAdminEvents(t *testing.T) {
 	a := newAuditRig(t)
 	const good = "Bearer " + auditAdminToken
@@ -94,15 +93,23 @@ func TestAuditAdminEvents(t *testing.T) {
 	if err := json.Unmarshal(created, &key); err != nil || key.ID == "" || key.Secret == "" {
 		t.Fatalf("create answered %s (%v)", created, err)
 	}
+	rotated := a.call(t, "POST", "/v1/keys/"+key.ID+"/rotate", good, "", http.StatusCreated)
+	var next struct{ Secret string }
+	if err := json.Unmarshal(rotated, &next); err != nil || next.Secret == "" {
+		t.Fatalf("rotate answered %s (%v)", rotated, err)
+	}
+	a.call(t, "POST", "/v1/keys/"+key.ID+"/rotate?grace=0", good, "", http.StatusCreated)
 	for _, id := range []string{key.ID, key.ID, "some-other-key"} {
 		if _, ok := a.hub.Add(&keyConn{id}); !ok {
 			t.Fatal("hub refused a conn")
 		}
 	}
 	a.call(t, "DELETE", "/v1/keys/"+key.ID, good, "", http.StatusNoContent)
-	// These two change nothing, so they are not events.
+	// These change nothing, so they are not events.
 	a.call(t, "GET", "/v1/keys", good, "", http.StatusOK)
 	a.call(t, "DELETE", "/v1/keys/no-such-key", good, "", http.StatusNotFound)
+	a.call(t, "POST", "/v1/keys/no-such-key/rotate", good, "", http.StatusNotFound)
+	a.call(t, "POST", "/v1/keys/"+key.ID+"/rotate", good, "", http.StatusConflict)
 	// No token, a wrong one, and the wrong scheme.
 	a.call(t, "GET", "/v1/keys", "", "", http.StatusUnauthorized)
 	a.call(t, "POST", "/v1/keys", "Bearer presented-81c2e7", `{"name":"app"}`, http.StatusUnauthorized)
@@ -115,6 +122,10 @@ func TestAuditAdminEvents(t *testing.T) {
 	want := []map[string]any{
 		{"level": "INFO", "msg": "key.create", "audit": true,
 			"remote_addr": auditCaller, "key_id": key.ID, "name": "app"},
+		{"level": "INFO", "msg": "key.rotate", "audit": true,
+			"remote_addr": auditCaller, "key_id": key.ID, "grace": "24h0m0s"},
+		{"level": "INFO", "msg": "key.rotate", "audit": true,
+			"remote_addr": auditCaller, "key_id": key.ID, "grace": "0s"},
 		{"level": "INFO", "msg": "key.revoke", "audit": true,
 			"remote_addr": auditCaller, "key_id": key.ID, "connections_closed": 2.0},
 		refused("GET", "/v1/keys"),
@@ -128,6 +139,8 @@ func TestAuditAdminEvents(t *testing.T) {
 	for what, secret := range map[string]string{
 		"the key secret":              key.Secret,
 		"the key secret's hash":       auth.HashSecret(key.Secret),
+		"the second secret":           next.Secret,
+		"the second secret's hash":    auth.HashSecret(next.Secret),
 		"the admin token":             auditAdminToken,
 		"the presented bearer token":  "presented-81c2e7",
 		"the presented basic secret":  "presented-77aa04",
