@@ -339,7 +339,10 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   exit, SQLite keys surviving a restart.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process
   against a real upgrade handler and checks its exit codes 0, 2, 3, 5 and 7
-  and its `SUMMARY` line.
+  and its `SUMMARY` line. Also checks that a blocked publisher catches up
+  without skipping a publish.
+- `cmd/loadtest/hist_test.go`: the load generator's latency histogram against
+  an exact sort of a million samples.
 - `clients/js/test/`: unit tests plus an end-to-end suite against a real
   server binary (`WIREFAN_BIN`, or `wirefan`/`wirefan.exe` at the repo
   root; skipped with a notice otherwise).

@@ -32,11 +32,15 @@ frames are now encoded by `marshalFrame` without HTML escaping (the load
 generator's `{"t":<unix ns>}` payload has no characters that were escaped,
 so its frames are byte-identical), that the per-connection publish limit is
 now checked before the per-key one (both still run on every accepted
-publish), and that `readPump` no longer creates a timeout context for each
-read; `hub.Broadcast` and both fanout implementations are unchanged. The Go
-toolchain changed too: `go.mod` named `toolchain go1.26.5` when these runs
-were made and now requires at least go1.26.8, so a 1.0 build has a newer
-compiler, runtime and standard library.
+publish), that every inbound message is checked for valid UTF-8, and that
+`readPump` no longer creates a timeout context for each read;
+`hub.Broadcast` and both fanout implementations are unchanged. Two changes
+made after 1.0 can move these numbers as well: a connection's send queue
+holds 256 frames instead of 64 and counts their bytes, and the server yields
+the CPU after each publish it accepts. The Go toolchain changed too:
+`go.mod` named `toolchain go1.26.5` when these runs were made and now
+requires at least go1.26.8, so a 1.0 build has a newer compiler, runtime and
+standard library.
 
 ## Methodology
 
@@ -124,6 +128,21 @@ subscribers per channel, and why it reads lowest at 5,000 connections,
 the only scale run with a 20 s ramp-up (all other rows used the 5 s
 default; exact invocations are under Reproducing). Rows with different
 ramp-ups are not directly comparable on delivered msg/s.
+
+"Client p50" and "Client p99" run from the timestamp in a publish to the
+moment a subscriber has read the event. `cmd/loadtest` counts every event it
+receives, so `samples` equals `recv` in its `SUMMARY` line. The counts are
+kept in a histogram: a percentile can read up to 0.8% high, never low, and
+the maximum is exact. A publish that is overdue, because the write before it
+blocked or the load generator ran short of CPU, is sent at once and timed
+from when it was due.
+
+The published runs used older code, which skipped the publishes that came due
+while a write was blocked, and could lose latency samples without saying so.
+It lost none in these runs: `samples` equals `recv` in all 43 raw files. Each
+of them also sent at least 99.8% of its scheduled publishes. A run with a
+stalled publisher now reports a higher latency than the older code would
+have, because the stall counts.
 
 "Broadcast mean" is the mean time a
 publish spends in the server's broadcast call: for `per-conn` fanout that

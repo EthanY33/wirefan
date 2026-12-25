@@ -99,6 +99,13 @@ exactly what that covers.
   most 2 ahead of the server's connection count, and rescans peers at most
   twice per frame. The first pulse from a new sender is still drawn from its
   place in the diagram.
+- The load generator (`cmd/loadtest`) could lose latency samples in a large
+  run without saying so, and it skipped the publishes that came due while a
+  write was blocked. It now counts every sample, and it sends those publishes
+  late and times them from when they were due, so a stalled publisher shows up
+  as higher latency. The `SUMMARY` line ends with the number of `samples`. A
+  `--rate` of 0 or less is refused with a message instead of a panic. No
+  published benchmark number was affected.
 
 ## [1.0.2] - 2026-11-16
 
