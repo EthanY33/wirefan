@@ -220,7 +220,10 @@ exactly what that covers.
   settled. The `closed` event has two new reasons for this: `key-revoked`,
   when the key is revoked while the client is connected, and `auth-failed`,
   when the server answers `401` `invalid key`. A TypeScript `switch` that has
-  to cover every `closed` reason needs both.
+  to cover every `closed` reason needs both. Upgrade the server before the
+  client. Up to 1.0.2 it also answers `401` `invalid key` while it cannot read
+  its key database, and the client would then stop although the key is valid.
+  With the new option `fetch: false` it keeps retrying.
 - JavaScript client: from the second failed dial in a row on, it also sends a
   plain `GET` to the connect URL to learn why it is refused, and
   `reconnecting` events carry a `hint` when the reason is the per-IP
