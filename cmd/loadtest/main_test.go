@@ -3,14 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/EthanY33/wirefan/internal/auth"
@@ -163,7 +167,20 @@ func TestCleanRunExits0(t *testing.T) {
 	t.Parallel()
 	s := startServer(t, 4, ratelimit.New(100, 200, time.Hour))
 	r := s.loadtest(t, s.keys, "--conns=20", "--channels=4", "--rate=5", "--dur=2s", "--rampup=200ms")
-	r.check(t, 0, "attempted=20 connected=20 dial_failed=0 sub_failed=0 died_early=0 server_errors=0 sent>0 recv>0")
+	// Every event has to be in the latency figures as well.
+	samples := " samples=" + r.summary["recv"]
+	r.check(t, 0, "attempted=20 connected=20 dial_failed=0 sub_failed=0 died_early=0 server_errors=0 sent>0 recv>0"+samples)
+}
+
+func TestRateHasToBePositive(t *testing.T) {
+	t.Parallel()
+	for _, rate := range []string{"0", "-1", "1e10"} {
+		r := new(testServer).loadtest(t, []string{"unused"}, "--conns=1", "--rampup=0s", "--rate="+rate)
+		// A panic would exit with 2.
+		if r.exit != 1 || !strings.Contains(r.output, "--rate") {
+			t.Errorf("--rate=%s: exit code %d, want 1 and a message that names --rate. It printed:\n%s", rate, r.exit, r.output)
+		}
+	}
 }
 
 func TestNothingConnectedExits2(t *testing.T) {
@@ -218,4 +235,76 @@ func TestServerGoneExits7(t *testing.T) {
 	// Longer than a run may take, so nothing but the shutdown can end it.
 	r := s.loadtest(t, s.keys, "--conns=4", "--channels=1", "--dur=1m", "--rampup=0s")
 	r.check(t, 7, "attempted=4 connected=4 dial_failed=0 sub_failed=0 died_early=4")
+}
+
+// The third publish blocks for 200 ms, as a write does when the server stops
+// reading. The 20 that come due in the meantime have to go out right after it,
+// each with the time it was due, or the stall would not show in the latencies.
+func TestStalledPublisherSkipsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 495*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		var stamps, want []time.Duration
+		err := publishLoop(ctx, "stalled", 10*time.Millisecond, func(frame []byte) error {
+			var publish struct{ Data struct{ T int64 } }
+			if err := json.Unmarshal(frame, &publish); err != nil {
+				return err
+			}
+			stamps = append(stamps, time.Unix(0, publish.Data.T).Sub(start))
+			if len(stamps) == 3 {
+				time.Sleep(200 * time.Millisecond)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		for due := 10 * time.Millisecond; due < 495*time.Millisecond; due += 10 * time.Millisecond {
+			want = append(want, due)
+		}
+		if !slices.Equal(stamps, want) {
+			t.Errorf("publishes were stamped\n%v\nwant\n%v", stamps, want)
+		}
+	})
+}
+
+// The four latencies look alike, so one printed in another's place would pass
+// for a result. Those recorded here are the upper edges of their buckets, which
+// the histogram gives back exactly.
+func TestReportNamesTheRightLatencies(t *testing.T) {
+	lat := new(latencyHist)
+	for _, s := range []struct{ n, ns int64 }{{1800, 1<<20 - 1}, {190, 1<<21 - 1}, {9, 1<<22 - 1}, {1, 1<<23 - 1}} {
+		for range s.n {
+			lat.record(s.ns)
+		}
+	}
+	ctrs := new(counters)
+	ctrs.connected.Store(1)
+	ctrs.sent.Store(1)
+	ctrs.recv.Store(2000)
+
+	f, err := os.Create(filepath.Join(t.TempDir(), "report.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = f
+	report(ctrs, lat)
+	os.Stdout = stdout
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"latency p50: 1048.6us latency p99: 2097.2us latency p999: 4194.3us latency max: 8388.6us",
+		"p50_us=1048.6 p99_us=2097.2 p999_us=4194.3 max_us=8388.6 samples=2000",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(string(out)), " "), want) {
+			t.Errorf("want %q in\n%s", want, out)
+		}
+	}
 }
