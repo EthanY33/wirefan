@@ -354,10 +354,12 @@ curl -s -X POST http://127.0.0.1:6060/v1/keys \
 # expect: {"id":"01...","name":"production-app","secret":"<hex>"}
 ```
 
-The `secret` is shown **once**; store it in your app's config. It is only
-needed for `private-`/`presence-` channel auth via `POST /v1/auth/sign`;
-plain channels need only the key `id`. Keys persist in SQLite at
-`/var/lib/wirefan/wirefan.db` and survive restarts and upgrades.
+The `secret` is shown **once**; store it in the config of your app server,
+which needs it to sign tokens for `private-`/`presence-` channels
+(`POST /v1/auth/sign`) and to publish without a WebSocket
+(`POST /v1/publish`). Browsers connect with the key `id` alone and must never
+get the secret. Keys persist in SQLite at `/var/lib/wirefan/wirefan.db` and
+survive restarts and upgrades.
 
 To list the keys, without their secrets, and to revoke one:
 
@@ -370,10 +372,10 @@ sudo /usr/local/bin/wirefan keys revoke --state-dir=/var/lib/wirefan <key-id>
 (Up to v1.0.2: `GET /v1/keys` and `DELETE /v1/keys/<key-id>`, with the same
 header as above.)
 
-Revocation takes effect at once: new connections and sign requests with
-that key are refused with `401`, and sockets already open under it are
-closed with WebSocket close code `1008`, reason `key revoked` (the closes
-run in the background, so they can finish just after the command does).
+Revocation takes effect at once: new connections, sign requests and publishes
+over HTTP with that key are refused with `401`, and sockets already open under
+it are closed with WebSocket close code `1008`, reason `key revoked` (the
+closes run in the background, so they can finish just after the command does).
 
 End-to-end pub/sub check from your laptop:
 
@@ -636,7 +638,8 @@ client:
   subscribes. An idle server therefore reads 1, except for up to 5
   seconds after each sweep has removed the unsubscribed stats channel.
 - `wirefan_messages_published_total` (counter): messages accepted for
-  fanout.
+  fanout, over a WebSocket or with `POST /v1/publish`. A message to a
+  channel without subscribers counts too.
 - `wirefan_messages_dropped_total{reason}` (counter): messages not
   delivered because a subscriber's send buffer was full. Nonzero is the
   documented at-most-once behavior, not a bug. The reason follows from
@@ -648,7 +651,9 @@ client:
   spends in the fanout call. With the default `--fanout=per-conn` that is
   queueing the event on every subscriber's send buffer (not the network
   write). With `--fanout=sharded` it is only the handoff to a worker
-  queue, so the per-subscriber work is not included.
+  queue, so the per-subscriber work is not included. A `POST /v1/publish` to a
+  channel that nobody has joined skips that call, so there can be fewer samples
+  than published messages.
 - `wirefan_upgrade_rejected_total{reason}` (counter): refused WebSocket
   upgrades. Four reasons exist: `bad_key` (missing, unknown, or revoked
   key; the client gets `401`), `store_error` (the key store could not
@@ -663,7 +668,8 @@ client:
 - `wirefan_auth_failures_total` (counter): failed subscribe-token checks
   on `private-`/`presence-` channels.
 - `wirefan_rate_limited_total{scope, op}` (counter): requests a rate
-  limit refused; the client gets `RATE_LIMITED` or `RATE_LIMITED_CONN`.
+  limit refused; the client gets `RATE_LIMITED` or `RATE_LIMITED_CONN`, or
+  `429` from `POST /v1/publish`, which only the `key` limit can refuse.
   `scope` is whose limit it was: `conn` (one connection), `key_ip` (one
   client address on one API key; stays 0 unless you set
   `WIREFAN_KEY_IP_RATE`) or `key` (a whole API key, so every client on
@@ -786,8 +792,8 @@ load balancers can drain; steady state is `200` `ok`.
 `/v1/ready` is the one to monitor. It answers `200` `ready` in steady state
 and `503` `draining` during shutdown like `/v1/health`, and also `503`
 `key store unavailable` when the key database cannot be read. New
-connections and sign requests are then refused with the same words, while
-`/v1/health` stays `200`. The cause is in the log:
+connections, sign requests and publishes over HTTP are then refused with the
+same words, while `/v1/health` stays `200`. The cause is in the log:
 
 ```bash
 sudo journalctl -u wirefan --since "10 min ago" | grep 'lookup key'
@@ -796,7 +802,7 @@ sudo journalctl -u wirefan --since "10 min ago" | grep 'lookup key'
 
 `context deadline exceeded` as the cause means that the database did not
 answer within a second, for example because the disk is busy. Only `/v1/ready`
-has that limit, so new connections and sign requests can still succeed then.
+has that limit, so the other requests can still succeed then.
 
 `/v1/ready` reads one key and not the whole database, so damage that only
 affects other keys can go unnoticed. `wirefan db check` reads all of it
@@ -858,21 +864,26 @@ log line, check it after an upgrade.
 
 The limits on what one client or one API key may do have flags. The
 defaults fit an app whose browsers publish for themselves. The usual reason
-to raise one is a backend that publishes for everybody over a single
-connection: it gets `RATE_LIMITED_CONN` above 50 messages a second until you
-raise `--conn-publish-rate`, and then `RATE_LIMITED` above 100 until you
-raise `--key-rate` too. `WIREFAN_KEY_IP_RATE`, if you set it, has to be as
-high as well, because it applies to every API key.
+to raise one is a backend that publishes for everybody. With
+`POST /v1/publish` it gets `429` above 100 messages a second until you raise
+`--key-rate`, and no other rate applies. Everything that uses the same API key
+draws on that budget, so a backend may need a key of its own.
+
+A backend that publishes over a single WebSocket gets `RATE_LIMITED_CONN`
+above 50 messages a second until you raise `--conn-publish-rate`, and then
+`RATE_LIMITED` above 100 until you raise `--key-rate` too.
+`WIREFAN_KEY_IP_RATE`, if you set it, has to be as high as well, because it
+applies to every API key.
 
 | Flag | Default | Accepts | What it limits |
 | --- | --- | --- | --- |
-| `--key-rate` | 100 | 1 to 1000000 | Publishes, subscribes and unsubscribes per second for one API key, all its connections together. |
+| `--key-rate` | 100 | 1 to 1000000 | Publishes, subscribes and unsubscribes per second for one API key, all its connections and `POST /v1/publish` together. |
 | `--key-burst` | 200 | 1 to 4096 | How many of those may come at once. |
 | `--conn-publish-rate` | 50 | 1 to 1000000 | Publishes per second for one connection. |
 | `--conn-publish-burst` | 100 | 1 to 4096 | How many of those may come at once. |
 | `--max-channels-per-conn` | 64 | 1 to 4096 | Channels one connection may be subscribed to. |
 | `--max-subscribers-per-channel` | 10000 | 1 to 1000000 | Connections that may be subscribed to one channel. |
-| `--max-frame-bytes` | 65536 | 1024 to 1048576 | Size in bytes of one message from a client. |
+| `--max-frame-bytes` | 65536 | 1024 to 1048576 | Size in bytes of one message from a client, or of the body of one `POST /v1/publish`. |
 
 Add the ones you need to the end of the `ExecStart` command in
 `/etc/systemd/system/wirefan.service`, for example:

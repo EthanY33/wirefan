@@ -42,7 +42,7 @@ Connection: Upgrade
 
 `<API_KEY_ID>` is the `id` returned by `POST /v1/keys`. The secret is
 **not** sent on this endpoint; secrets are only used by app servers
-calling `/v1/auth/sign`.
+calling `/v1/auth/sign` and `/v1/publish`.
 
 ### 3.2 Pre-upgrade rejection codes
 
@@ -263,6 +263,9 @@ frame with `"op": "publish"`. Because a publisher must be subscribed to
 the channel, it receives its own `event` like every other subscriber (the
 server does no echo suppression).
 
+An app server can publish without a WebSocket, and without subscribing,
+with `POST /v1/publish` (§13.1).
+
 ### 5.8 `event` (Server → Client)
 
 Delivered to every subscriber of `channel`.
@@ -447,7 +450,7 @@ way. The server never sends 1003 (`UnsupportedData`).
 
 | Limit                            | Default        | Set with                                         |
 | -------------------------------- | -------------- | ------------------------------------------------ |
-| Max inbound message size         | 64 KiB         | `--max-frame-bytes`                              |
+| Max inbound message size, and size of a `/v1/publish` body | 64 KiB | `--max-frame-bytes`            |
 | Max channel name length          | 128 bytes      | fixed (`maxChannelNameLen` in `internal/conn/handler.go`) |
 | Max channels per connection      | 64             | `--max-channels-per-conn`                        |
 | Max subscribers per channel      | 10 000         | `--max-subscribers-per-channel`                  |
@@ -474,6 +477,10 @@ per-connection bucket spends no per-key budget. A frame refused by an
 earlier check in §7 (for example `BAD_CHANNEL`, `RESERVED_CHANNEL` or
 `NOT_SUBSCRIBED`) is not charged at all.
 
+A `POST /v1/publish` (§13.1) belongs to no connection and is charged only
+to the per-API-key bucket, the same one the key's connections use. It is
+not charged either when an earlier check refuses it.
+
 An operator can also limit how much of a key's budget one client address
 may use: `WIREFAN_KEY_IP_RATE` sets the requests per second and
 `WIREFAN_KEY_IP_BURST` the burst (twice the rate if unset). This is off
@@ -484,7 +491,8 @@ refused there spends no per-key budget either. The answer is
 `RATE_LIMITED` with the message `too many requests from this address for
 this API key`, and a client should treat it like any other
 `RATE_LIMITED`. Addresses are counted as in §3.2: IPv4 clients by their
-full address, IPv6 clients by their /64 prefix.
+full address, IPv6 clients by their /64 prefix. The limit does not apply
+to `POST /v1/publish`, for which the caller needs the key's secret.
 
 The send buffer grows with `--key-burst`, and with
 `--conn-publish-burst` and `--max-channels-per-conn` when those two
@@ -507,7 +515,9 @@ reading. At the default message size, a burst of at most 64 messages, or
 of less than 1 MiB in total, cannot be refused however slowly the
 subscriber drains. Several connections publishing large bursts at the
 same moment on several CPUs, or on several keys, still depend on draining
-and can close subscribers that are reading.
+and can close subscribers that are reading. Requests to `/v1/publish`
+count as one connection here if each is sent after the answer to the one
+before it, and as several connections if they are in flight together.
 The first 64 queued messages are accepted whatever their size, as long as
 the queue stays within about 4 MiB in total. At the default message size
 64 of them always fit. With `--max-frame-bytes` at 1 MiB only four
@@ -521,7 +531,10 @@ cases instead of being closed.
 * **Single publisher → single subscriber, single channel:** FIFO. Each
   subscriber's send buffer is FIFO, and both `Fanout` implementations
   preserve publish order within a channel. With `--fanout=sharded` that
-  holds because every channel maps to one worker queue.
+  holds because every channel maps to one worker queue. An app server that
+  publishes with `POST /v1/publish` (§13.1) gets the same order if it sends
+  each request after the 202 to the one before it. Requests in flight
+  together have no order.
 * **Cross-publisher:** No global ordering. Two publishers writing
   concurrently to the same channel interleave arbitrarily. Under the
   default `--fanout=per-conn`, different subscribers may observe their
@@ -597,8 +610,8 @@ no answer to its request and has to time out by itself.
 ## 13. REST control plane
 
 Endpoints are split across two listeners. The **public listener**
-(`--listen`, default `:8080`) carries the data plane and the one
-endpoint app servers call; the **admin listener** (`--admin-addr`,
+(`--listen`, default `:8080`) carries the data plane and the two
+endpoints app servers call; the **admin listener** (`--admin-addr`,
 default `127.0.0.1:6060`, loopback on purpose) carries key management,
 metrics, and profiling.
 
@@ -608,8 +621,9 @@ Public listener:
 | ------ | --------------------- | ----------------------------- | -------------------------------------- |
 | GET    | `/v1/connect`         | `?key=<id>`                   | WebSocket upgrade (§3).                |
 | POST   | `/v1/auth/sign`       | `Bearer <id>:<secret>` (prefix optional) | Sign a `private-` or `presence-` channel token. Body: `{socket_id, channel}`. Returns `{token}`. Status codes in §4. |
+| POST   | `/v1/publish`         | `Bearer <id>:<secret>` (prefix optional) | Publish an event without a WebSocket. Body: `{channel, data}`. Returns 202 `{id}`. Status codes in §13.1. |
 | GET    | `/v1/health`          | none                          | `200 ok` while serving; `503 draining` during shutdown. |
-| GET    | `/v1/ready`           | none                          | `200 ready` while serving with API keys that can be read (it tries one of them); `503 draining` during shutdown; `503 key store unavailable` when they cannot be read, which is then also the answer of `/v1/connect` (§3.2) and `/v1/auth/sign` (§4), or when that takes longer than 1 second, a limit those two do not have. |
+| GET    | `/v1/ready`           | none                          | `200 ready` while serving with API keys that can be read (it tries one of them); `503 draining` during shutdown; `503 key store unavailable` when they cannot be read, which is then also the answer of `/v1/connect` (§3.2), `/v1/auth/sign` (§4) and `/v1/publish` (§13.1), or when that takes longer than 1 second, a limit those three do not have. |
 | GET    | `/`                   | none                          | Embedded demo client (web/).           |
 
 Admin listener:
@@ -628,8 +642,8 @@ otherwise. `/metrics` and `/debug/pprof/*` check nothing; they rely
 entirely on the admin listener being bound to loopback or an internal
 network.
 
-Revoking a key refuses it from then on: `/v1/connect` answers 401 and
-`/v1/auth/sign` answers 401 for it. Every WebSocket still open with that
+Revoking a key refuses it from then on: `/v1/connect`, `/v1/auth/sign`
+and `/v1/publish` answer 401 for it. Every WebSocket still open with that
 key is closed with **1008**, reason `key revoked`. Those closes run
 asynchronously, so the 204 can arrive before they finish.
 
@@ -639,6 +653,47 @@ boot: the `WIREFAN_ADMIN_TOKEN` env var if set; else the contents of
 a freshly generated token written to that file with mode 0600 and
 reused on every subsequent boot. Operators retrieve it by reading the
 file.
+
+### 13.1 `POST /v1/publish`
+
+Publishes one event for an app server that has no WebSocket open:
+
+```
+POST /v1/publish
+Authorization: Bearer <id>:<secret>
+
+{ "channel": "private-room42", "data": { "msg": "hello", "from": "alice" } }
+```
+
+The credentials are written as for `/v1/auth/sign` (§4). `channel` and
+`data` are those of a `publish` frame (§5.7), and every subscriber of the
+channel gets the same `event` frame (§5.8) as if the publish had come in
+over a WebSocket. The app server does not have to be subscribed. It needs no
+token for a `private-` or `presence-` channel, because with the secret it
+could have one signed for any channel.
+
+The server makes these checks in order and answers the first one that fails:
+
+| HTTP | Body                                  | When                                   |
+| ---- | ------------------------------------- | -------------------------------------- |
+| 503  | `draining`                            | The server is shutting down, so its subscribers are being disconnected. Retry with backoff. |
+| 401  | `bad credentials`                     | The credentials are missing or contain no `:`, the key is unknown or revoked, or the secret is wrong. Checked before the body is read. |
+| 503  | `key store unavailable`               | The key store could not be read, so the credentials were not checked. Retry with backoff. |
+| 413  | `body exceeds <n> bytes`              | The body is longer than a WebSocket message may be (default 65536 bytes, `--max-frame-bytes`, §9). |
+| 400  | `bad request: ` and the reason        | The body is not valid UTF-8 or is not one JSON object, it has a field other than `channel` and `data`, or `channel` is not a valid name (§6) or starts with `_`. |
+| 429  | `too many publishes for this API key` | The budget of the API key is used up (§9). `Retry-After` is `1`. |
+| 202  | `{"id": "..."}`                       | Otherwise. `id` is the `id` of the event. |
+
+A 202 means that the server took the event, not that anybody received it. A
+channel without subscribers gets a 202 too, and delivery is at most once
+(§10). If the answer gets lost, the event may have been sent, and publishing
+it again then sends a second event with another `id`. If that matters, put an
+id of your own in `data`.
+
+A body field that the server does not know is an error here, unlike in a
+frame (§14), so that nobody relies on an option that this version does not
+have. The replies carry no CORS headers, because the secret must never be in
+a browser.
 
 ## 14. Versioning
 

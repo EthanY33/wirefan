@@ -134,8 +134,8 @@ numbers do not).
    minute), then calls `Server.Run`.
 3. `internal/server/server.go: New`: calls `metrics.Register` and
    registers routes. Public mux: `/v1/health`, `GET /v1/ready`,
-   `POST /v1/auth/sign`, WS at `/v1/connect`, and the embedded demo at
-   `/`. Admin mux (separate listener, `--admin-addr`, default
+   `POST /v1/auth/sign`, `POST /v1/publish`, WS at `/v1/connect`, and the
+   embedded demo at `/`. Admin mux (separate listener, `--admin-addr`, default
    `127.0.0.1:6060`): `/v1/keys`, `/metrics`, `/debug/pprof/*`. Only the
    `/v1/keys` routes check the admin token; the rest rely on the listener
    being loopback or internal. The public `http.Server` gets
@@ -189,8 +189,9 @@ numbers do not).
      between.
    - `publish` → `handlePublish`. Rejects reserved `_*` channels,
      requires prior subscription, charges the per-conn publish bucket,
-     then the shared ones (`allowKey`), encodes the event with `marshalFrame`
-     (ULID `id`, no HTML escaping), then calls `Fanout.Broadcast`.
+     then the shared ones (`allowKey`), and ends in `Publish`, which counts
+     the event, encodes it with `marshalFrame` (ULID `id`, no HTML
+     escaping) and calls `Fanout.Broadcast`.
    - `unsubscribe` → `handleUnsubscribe`. Charges the same buckets as
      subscribe, drops the subscription and acks.
 
@@ -198,10 +199,17 @@ numbers do not).
    (`sendOpError`; `channel` is left out when it is over 128 bytes).
    `BAD_JSON` and `BAD_TYPE` carry neither.
 
+   An app server can also publish without a connection.
+   `internal/server/rest.go: publish` (`POST /v1/publish`) checks the key's
+   secret (`authKey`, as `sign` does) and the body, charges only the key's
+   bucket, finds the channel with `registry.Lookup` and ends in the same
+   `conn.Publish`.
+
 **Fanout.**
 
 9. `internal/fanout/perconn.go` (default): inline `hub.Broadcast` on
-   the publisher's own read goroutine. Zero extra hops.
+   the publisher's own read goroutine, or on that of the HTTP request. Zero
+   extra hops.
 10. `internal/fanout/sharded.go`: fixed pool of `GOMAXPROCS` workers; a
     broadcast is queued to the worker picked by a hash of the channel
     name, so one channel always uses the same worker.
@@ -223,10 +231,10 @@ numbers do not).
 **Shutdown.**
 
 13. SIGTERM cancels the root ctx. `Server.Run` flips `/v1/health` to
-    503 (from then on `/v1/connect` also answers 503) and calls
-    `Hub.Drain` (`internal/hub/hub.go: Drain`) with a 30 s limit: it bars
-    `Hub.Add` so a reconnecting client cannot slip in, sends 1001
-    `shutdown` to every tracked conn concurrently,
+    503 (from then on `/v1/connect` and `/v1/publish` also answer 503)
+    and calls `Hub.Drain` (`internal/hub/hub.go: Drain`) with a 30 s
+    limit: it bars `Hub.Add` so a reconnecting client cannot slip in,
+    sends 1001 `shutdown` to every tracked conn concurrently,
     waits for them to deregister, and force-closes (no close frame) any
     still open when the limit passes. Run then shuts down the admin
     listener, then the public one (5 s each; whatever HTTP requests are
@@ -244,12 +252,12 @@ only counters end in `_total`.
 | ------ | ---- | ----------- |
 | `wirefan_connections` | gauge | `internal/conn/conn.go: Run` |
 | `wirefan_channels` | gauge, read at scrape time | `registry.Len`, installed by `metrics.SetChannelSource` in `cmd/wirefan/main.go: run` |
-| `wirefan_messages_published_total` | counter | `internal/conn/handler.go: handlePublish` |
-| `wirefan_broadcast_latency_seconds` | histogram | `handlePublish`, around `Fanout.Broadcast` |
+| `wirefan_messages_published_total` | counter | `internal/conn/handler.go: Publish` |
+| `wirefan_broadcast_latency_seconds` | histogram | `Publish`, around `Fanout.Broadcast` |
 | `wirefan_messages_dropped_total{reason}` | counter | `internal/conn/handler.go: Conn.Send` (`slow_consumer`), `internal/conn/policy.go` (`drop_oldest`, `drop_newest`) |
 | `wirefan_upgrade_rejected_total{reason}` | counter | `internal/server/upgrade.go: ServeHTTP` (`bad_key`, `store_error`, `phantom_cap`, `draining`) |
 | `wirefan_auth_failures_total` | counter | `internal/conn/handler.go: handleSubscribe` |
-| `wirefan_rate_limited_total{scope, op}` | counter | `internal/conn/handler.go: sendRateLimited` (`conn`, `key_ip`, `key`; `publish`, `control`) |
+| `wirefan_rate_limited_total{scope, op}` | counter | `internal/conn/handler.go: sendRateLimited` (`conn`, `key_ip`, `key`; `publish`, `control`), `internal/server/rest.go: publish` (`key`; `publish`) |
 | `wirefan_conn_closed_total{reason}` | counter | `internal/conn/conn.go: Run`, from the first `setCloseCause` call (`message_too_big`, `slow_consumer`, `key_revoked`, `shutdown`, `liveness`, `write_timeout`), or `client` without one |
 
 `metrics.SnapshotBasic` reads the same collectors for the
@@ -260,7 +268,11 @@ only counters end in `_total`.
 - `conn.ValidateChannelName` and `conn.ChannelRequiresAuth` are the
   channel rules shared by the WS handler and `POST /v1/auth/sign`
   (`internal/server/rest.go: sign`, which also requires `socket_id` to
-  be a ULID).
+  be a ULID). `POST /v1/publish` (`publish` in the same file) shares
+  `conn.ValidateChannelName` and `conn.ChannelReserved`.
+- `conn.Publish` is what a publish on a WebSocket and `POST /v1/publish`
+  have in common, so that subscribers get the same frame from both. Its
+  channel is nil if the registry has none with that name.
 - `conn.WithNetConn` is the `http.Server.ConnContext` hook `server.New`
   installs.
 - `hub.Hub`: `Add` returns `(websocket.CloseError, bool)`, false plus the
@@ -270,8 +282,9 @@ only counters end in `_total`.
   closed; `Drain(ctx, grace)`. Tracked conns implement the unexported
   `trackedConn` interface (`APIKeyID`, `CloseFrame`, `CloseNow`), which
   `*conn.Conn` provides.
-- `server.NewRestHandler(store, adminToken, signingSecret, *hub.Hub)`
-  takes the Hub so a revoke can close live conns.
+- `server.NewRestHandler(RestDeps)` takes the Hub so a revoke can close
+  live conns, and the registry, the fanout and the per-key limiter for
+  `POST /v1/publish`.
 - `registry.Registry` includes `CompareAndDelete`, which `Sweep` uses to
   remove an empty channel while holding its `SubsMu`.
 
@@ -307,6 +320,7 @@ only counters end in `_total`.
 | Modify what a key revoke does       | `internal/server/rest.go: revoke` + `internal/hub/hub.go: CloseKey` |
 | Add a reason for the server to close a conn | `internal/conn/conn.go: closeCauses`, `internal/metrics/prom.go: realRegister`; the reasons are listed in `docs/PROTOCOL.md` §8 and `docs/DEPLOY.md` §9 |
 | Sign HMAC channel tokens            | `internal/auth/token.go` (MAC layout in `macPayload`)  |
+| Change `POST /v1/publish`           | `internal/server/rest.go: publish`, `parsePublish`; what it shares with a publish on a WebSocket is `internal/conn/handler.go: Publish` |
 | Edit the demo client UI             | `web/index.html`, `web/client.js`, `web/diagram.js` (live fanout diagram), `web/styles.css`; a new file also goes on the `//go:embed` line in `web/embed.go` |
 | Change the JS client                | `clients/js/src/index.ts`, then `npm run vendor:web` to regenerate `web/wirefan-client.js` (CI fails if it is stale) |
 
@@ -332,6 +346,10 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   draining; `/v1/ready` also 503 when the key store cannot answer.
 - `internal/server/rest_test.go`: key admin, revoke closing live conns,
   `/v1/auth/sign` input checks.
+- `internal/server/publish_test.go`: `POST /v1/publish` on a server built by
+  `New`, under both fanouts: the same event as from a WebSocket, each refusal,
+  the rate limit it shares with connections, channels that come and go, and a
+  burst that a reading subscriber survives.
 - `internal/server/audit_test.go`: the log lines for admin events, and that
   they hold no secret or token.
 - `internal/server/upgrade_test.go`: key check, trusted proxies and

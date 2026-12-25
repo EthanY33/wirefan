@@ -107,6 +107,22 @@ Return an empty string only when the user may not join, since it makes the clien
 
 The callback runs once per subscribe attempt, including automatic resubscribes. Each call has `authorizeTimeoutMs` to settle (default: the value of `ackTimeoutMs`, 10 s). Past that the attempt fails with `AuthorizeTimeoutError`: your `subscribe()` call rejects with it, a resubscribe after a reconnect reports it on `error` and retries, and a token that arrives late is discarded. Raise the option if your token endpoint can legitimately take longer.
 
+## Publishing from your server
+
+Your server does not need this client to publish. One HTTP request does it, with the id and the secret of an API key:
+
+```js
+const res = await fetch("https://relay.example.com/v1/publish", {
+  method: "POST",
+  headers: { Authorization: `Bearer 01...:${process.env.WIREFAN_KEY_SECRET}` }, // 01... is the key id
+  body: JSON.stringify({ channel: "private-user-42", data: { hello: "world" } }),
+});
+if (!res.ok) throw new Error(`not published: HTTP ${res.status} ${await res.text()}`);
+const { id } = await res.json(); // the id that subscribers see as ev.id
+```
+
+This works on every channel, also on `private-` and `presence-` ones, without a token and without subscribing. Do it only on your server, because the secret must never reach the browser. A `429` means that the API key is over its rate limit, which it shares with every client that connects with the same id; wait for the number of seconds in `Retry-After` and send it again. [docs/PROTOCOL.md](../../docs/PROTOCOL.md) section 13.1 has all the answers. The server has to be newer than 1.0.2.
+
 ## Events
 
 ```js

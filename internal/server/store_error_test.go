@@ -183,7 +183,7 @@ func TestUpgradeLookupCanceledByClientIsNotAStoreError(t *testing.T) {
 // RestHandler backed by s and returns the recorded response.
 func signWith(s store.Store, ctx context.Context, creds string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
-	NewRestHandler(s, "admin-tok", "server-signing-secret", hub.New()).Register(mux)
+	NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "server-signing-secret", Hub: hub.New()}).Register(mux)
 	body := strings.NewReader(`{"socket_id":"` + testSocketID + `","channel":"private-room"}`)
 	req := httptest.NewRequest("POST", "/v1/auth/sign", body).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer "+creds)

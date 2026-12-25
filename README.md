@@ -114,7 +114,18 @@ client  {"type":"publish","channel":"chat","data":{"hello":"world"}}
 server  {"type":"event","channel":"chat","data":{"hello":"world"},"id":"01..."}
 ```
 
-The secret is only needed for `private-` and `presence-` channels. Keep it on your server.
+Your backend can publish without a WebSocket. It needs the secret as well as
+the id, and a release newer than v1.0.2:
+
+```bash
+curl http://localhost:8080/v1/publish \
+  -H 'Authorization: Bearer <id>:<secret>' \
+  -d '{"channel":"chat","data":{"hello":"world"}}'
+# {"id":"01..."}
+```
+
+Keep the secret on your server. Clients only need the id, and a token for each
+`private-` or `presence-` channel, which your server asks wirefan to sign.
 
 ## How it works
 
@@ -123,10 +134,10 @@ The secret is only needed for `private-` and `presence-` channels. Keep it on yo
 </p>
 
 One process runs two listeners. The public one (`--listen`, default `:8080`)
-carries WebSocket traffic, token signing, the health check and the demo
-page. The admin one (`--admin-addr`, default `127.0.0.1:6060`) carries key
-administration, `/metrics` and `/debug/pprof/*`, and stays on loopback
-unless you move it.
+carries WebSocket traffic, publishes over HTTP, token signing, the health
+check and the demo page. The admin one (`--admin-addr`, default
+`127.0.0.1:6060`) carries key administration, `/metrics` and
+`/debug/pprof/*`, and stays on loopback unless you move it.
 
 The interesting parts are swappable behind interfaces and chosen at boot,
 so the same binary benchmarks both strategies:
@@ -142,8 +153,9 @@ so the same binary benchmarks both strategies:
   <img src="docs/img/message-lifecycle.png" alt="Sequence diagram: client A connects and subscribes, client B subscribes, client A publishes, and wirefan delivers the event to both subscribers" width="100%">
 </p>
 
-A publish is rate-limited per connection and per API key, stamped with a
-ULID, and copied into the send buffer of every subscriber on the channel.
+A publish is rate-limited per API key and, on a WebSocket, per connection. It
+is stamped with a ULID and copied into the send buffer of every subscriber on
+the channel.
 Each connection has its own write pump and send buffer (256 messages by
 default, and no more than 1 MiB once it holds 64), so one slow reader cannot
 delay the others: when its buffer fills it is disconnected (with close code

@@ -42,7 +42,7 @@ func newAuditRig(t *testing.T) auditRig {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	h := hub.New()
 	mux := http.NewServeMux()
-	NewRestHandler(store.NewMemory(), auditAdminToken, "server-signing-secret", h).RegisterAdmin(mux)
+	NewRestHandler(RestDeps{Store: store.NewMemory(), AdminToken: auditAdminToken, SigningSecret: "server-signing-secret", Hub: h}).RegisterAdmin(mux)
 	return auditRig{mux, h, logs}
 }
 

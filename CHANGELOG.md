@@ -47,6 +47,13 @@ exactly what that covers.
 
 ### Added
 
+- `POST /v1/publish` lets an app server publish with one HTTP request. Before,
+  it had to keep a WebSocket open and subscribe to the channel first. The
+  request takes the id and the secret of an API key, as `/v1/auth/sign` does,
+  and the body `{"channel": ..., "data": ...}`. It works on `private-` and
+  `presence-` channels too and answers `202` with the id of the event. Of the
+  rate limits only the one of the API key applies, and above it the answer is
+  `429`. Section 13.1 of `docs/PROTOCOL.md` has all the answers.
 - `WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` limit how much of one API
   key's message budget a single client address may use, so one visitor cannot
   use up a key that many people share, such as a public demo key. The address

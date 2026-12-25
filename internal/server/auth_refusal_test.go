@@ -26,7 +26,7 @@ import (
 
 func newRestMux(s store.Store) *httptest.Server {
 	mux := http.NewServeMux()
-	NewRestHandler(s, "admin-tok", "server-signing-secret", hub.New()).Register(mux)
+	NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "server-signing-secret", Hub: hub.New()}).Register(mux)
 	return httptest.NewServer(mux)
 }
 

@@ -34,9 +34,9 @@ const (
 	// exceed it between them. readPump handles a burst that is already in its
 	// socket buffer in one run, so on one CPU every frame of it would be queued
 	// before a subscriber's writePump got a turn; at 64 slots a 100-frame burst
-	// closed subscribers that were reading normally. handlePublish therefore
-	// also yields after each admitted publish, so writePumps drain between the
-	// frames of a burst, as far as each peer's socket takes the data.
+	// closed subscribers that were reading normally. Publish therefore also
+	// yields after each event, so writePumps drain between the frames of a
+	// burst, as far as each peer's socket takes the data.
 	// Each slot costs 24 bytes per conn whether it is used or not.
 	sendChanSize = 256
 
@@ -56,8 +56,9 @@ const (
 	// accepts larger messages (Limits.MaxFrameBytes). Without it 64 events of
 	// 1 MiB could wait for one conn. At the default limits nothing can reach
 	// it: the count is then at most 65 events, the 64 in the queue and one that
-	// writePump has taken but not subtracted yet, and an event is at most 158
-	// bytes larger than the message it came in.
+	// writePump has taken but not subtracted yet, and an event is at most 175
+	// bytes larger than the POST /v1/publish body it came in, or 158 bytes larger
+	// than the message.
 	sendQueueMaxBytes = 66 * (64 << 10)
 )
 
@@ -139,8 +140,9 @@ type Conn struct {
 // field that is 0 means its default.
 type Limits struct {
 	// Requests (publish, subscribe and unsubscribe) per second for one API key,
-	// all its conns together, and how many of them may come at once. The bucket
-	// itself is Deps.RateLimit; a conn only sizes its send queue by the burst.
+	// all its conns and POST /v1/publish together, and how many of them may come
+	// at once. The bucket itself is Deps.RateLimit; a conn only sizes its send
+	// queue by the burst.
 	KeyRate, KeyBurst int
 
 	// Publishes per second for one conn, and how many of them may come at once.
@@ -148,7 +150,7 @@ type Limits struct {
 
 	MaxChannelsPerConn       int // channels one conn may be subscribed to
 	MaxSubscribersPerChannel int // conns that may be subscribed to one channel
-	MaxFrameBytes            int // size of one inbound message
+	MaxFrameBytes            int // size of one inbound message, or of a POST /v1/publish body
 }
 
 // Defaults of the Limits, and the control rate, which no flag changes.
@@ -157,8 +159,8 @@ const (
 	defaultMaxSubsPerChannel  = 10000
 	defaultMaxFrameBytes      = 64 << 10
 
-	// Per-API-key rate, shared by all conns on the key. sendChanSize has to
-	// stay above the burst.
+	// Per-API-key rate, shared by all conns on the key and POST /v1/publish.
+	// sendChanSize has to stay above the burst.
 	defaultKeyRate  = 100
 	defaultKeyBurst = 200
 

@@ -79,16 +79,22 @@ func shortenReadTimeout(srv *http.Server, d time.Duration) {
 // the per-IP cap, which only counts accepted WebSockets. One host could pin
 // file descriptors and goroutines without sending another byte. Every route
 // on both listeners is covered, whether its handler reads the body (the
-// /v1/keys decode) or returns without touching it (net/http then drains the
-// body before it writes the response).
+// /v1/keys decode, a /v1/publish with credentials) or returns without touching
+// it (net/http then drains the body before it writes the response).
 func TestStalledRequestBodyIsReaped(t *testing.T) {
 	const (
 		readTimeout = 300 * time.Millisecond
 		wait        = 5 * time.Second
 	)
+	var creds string
 	_, publicAddr, adminAddr := newServedServer(t, func(s *Server) {
 		shortenReadTimeout(s.srv, readTimeout)
 		shortenReadTimeout(s.adminSrv, readTimeout)
+		k, err := s.store.CreateKey(context.Background(), "app", auth.HashSecret("secret"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		creds = k.ID + ":secret"
 	})
 
 	cases := []struct {
@@ -96,6 +102,8 @@ func TestStalledRequestBodyIsReaped(t *testing.T) {
 	}{
 		{"public health", publicAddr, "/v1/health", ""},
 		{"public sign without credentials", publicAddr, "/v1/auth/sign", ""},
+		{"public publish without credentials", publicAddr, "/v1/publish", ""},
+		{"public publish", publicAddr, "/v1/publish", "Authorization: Bearer " + creds + "\r\n"},
 		{"public static root", publicAddr, "/", ""},
 		{"public connect without key", publicAddr, "/v1/connect", ""},
 		{"admin create key", adminAddr, "/v1/keys", "Authorization: Bearer admin-tok\r\n"},
