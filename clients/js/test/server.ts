@@ -45,15 +45,17 @@ async function freePorts(): Promise<[number, number]> {
 
 export class TestServer {
   readonly #env: Record<string, string>;
+  readonly #flags: string[];
   #port = 0;
   #adminPort = 0;
   #stateDir = "";
   #proc: ChildProcess | null = null;
   #log = "";
 
-  /** `env` adds to the server's environment, for example WIREFAN_IP_CAP. */
-  constructor(env: Record<string, string> = {}) {
+  /** `env` adds to the server's environment, for example WIREFAN_IP_CAP, and `flags` to its command line. */
+  constructor(env: Record<string, string> = {}, flags: string[] = []) {
     this.#env = env;
+    this.#flags = flags;
   }
 
   /** The public listener: the demo page, /v1/connect and /v1/auth/sign. */
@@ -84,6 +86,7 @@ export class TestServer {
         // sqlite store: minted keys must survive a restart.
         "--store=sqlite",
         `--db-path=${join(this.#stateDir, "itest.db")}`,
+        ...this.#flags,
       ],
       {
         env: {

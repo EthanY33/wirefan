@@ -38,7 +38,7 @@ publish), that every inbound message is checked for valid UTF-8, and that
 `readPump` no longer creates a timeout context for each read;
 `hub.Broadcast` and both fanout implementations are unchanged. Two changes
 made after 1.0 can move these numbers as well: a connection's send queue
-holds 256 frames instead of 64 and counts their bytes, and the server yields
+holds 320 frames instead of 64 and counts their bytes, and the server yields
 the CPU after each publish it accepts. The Go toolchain changed too:
 `go.mod` named `toolchain go1.26.5` when these runs were made and now
 requires at least go1.26.8, so a 1.0 build has a newer compiler, runtime and
@@ -256,7 +256,7 @@ Memory per connection does not depend on how fast the CPU is. Unlike the
 tables above, it can therefore be measured on a busy PC or a shared CI
 runner.
 
-- The result holds for the default send queue of 256 frames, and for wirefan
+- The result holds for the default send queue of 320 frames, and for wirefan
   alone. A proxy in front of it holds the same connections, and its memory
   comes on top.
 - `DURATION` has to outlast `RAMPUP` by well over 10 seconds. Otherwise the

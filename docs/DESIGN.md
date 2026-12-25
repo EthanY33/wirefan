@@ -947,7 +947,7 @@ Three policies, defined in `internal/conn/policy.go`. The operator picks
 one for the whole server with `--slow-consumer-policy`
 (`cmd/wirefan/main.go: newPolicy`):
 
-| Policy             | Flag value    | Behaviour when send chan (256 frames, 1 MiB past the first 64) is full |
+| Policy             | Flag value    | Behaviour when send chan (320 frames, 1 MiB past the first 64) is full |
 | ------------------ | ------------- | ---------------------------------------------------- |
 | `PolicyDisconnect` | `disconnect`  | **Default.** Returns `ErrSlowConsumer`; conn is closed with a best-effort 1008. |
 | `PolicyDropOldest` | `drop-oldest` | Evicts the head of the chan and enqueues the new message; if an ack or error frame took the freed slot, or the freed bytes are not enough, drops the new one. Never blocks, never errors. |
@@ -1019,10 +1019,11 @@ Every limit exists to bound a specific failure mode. Sources:
 | ------------------------------- | ------------- | -------------------------------------------------------- |
 | Max inbound message size, and size of a `/v1/publish` body | 64 KiB (`--max-frame-bytes`) | Per-conn memory; runaway publish payloads. |
 | Max channel name length         | 128 bytes     | Registry memory one conn can pin; the longest name an error frame echoes. |
+| Max `ref` length of a publish   | 64 bytes      | Size of the answer that repeats it: acks and error frames stay under 1 KiB. |
 | Max channel prefixes per API key | 32           | What one subscribe or publish on the key is compared with. |
 | Max channels per connection     | 64 (`--max-channels-per-conn`) | Single-conn worst case for the registry. |
-| Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
-| Send chan size                  | 256 frames, or 56 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading, and than one conn may send at once, so every request gets its answer; the first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
+| Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 320 queued frames). |
+| Send chan size                  | 320 frames, or 20 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than a burst the limiters admit can bring a conn, which is an event per request of the key and a `published` frame per publish of its own, so such a burst does not trip it for a conn that is reading; and more than the answers to all that one conn may send at once, so every request gets its answer. The first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
 | TCP send buffer of a conn       | 64 KiB under a drop policy (128 KiB on Linux), otherwise the kernel's choice | What a drop policy can no longer drop, and what a ping waits behind (§9). |
 | Rate per API key, sustained / burst | 100/s / 200 (`--key-rate`, `--key-burst`) | Shared by every conn on the key and by `/v1/publish`; publish, subscribe and unsubscribe all draw from it. |
 | Rate per client address on one API key, sustained / burst | off (`WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`) | What one visitor may take of a key that many people share; charged after the per-connection bucket and before the per-key one. IPv6 counted per /64. |
@@ -1085,7 +1086,9 @@ chan has to hold more frames than the largest burst the per-key bucket
 admits. When it did not, a burst within the limits disconnected clients
 that were reading (`11519df`). It also has to hold an answer to everything
 one conn may send at once: a request the key refuses is answered too, and
-an answer that finds the chan full is lost. So it grows with `--key-burst`,
+an answer that finds the chan full is lost. And a publish with a `ref`
+brings its sender two frames, the event and the `published` that confirms
+it. So it grows with `--conn-publish-burst`, and besides with `--key-burst`,
 or with `--conn-publish-burst` and `--max-channels-per-conn` when those two
 together are more (`Limits.sendQueueSlots` in `internal/conn/conn.go`), and
 no flag can make it shorter. The control burst follows

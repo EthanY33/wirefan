@@ -29,20 +29,22 @@ const protocolVersion = "v1"
 const (
 	// sendChanSize is how many frames the queue holds, unless a higher burst
 	// makes it longer (Limits.sendQueueSlots). Keep it above the largest
-	// burst the rate limiters admit: the per-key burst (defaultKeyBurst). Every
-	// conn on a key draws on that bucket, so the per-conn bursts below cannot
-	// exceed it between them. readPump handles a burst that is already in its
-	// socket buffer in one run, so on one CPU every frame of it would be queued
-	// before a subscriber's writePump got a turn; at 64 slots a 100-frame burst
-	// closed subscribers that were reading normally. Publish therefore also
-	// yields after each event, so writePumps drain between the frames of a
-	// burst, as far as each peer's socket takes the data.
+	// burst the rate limiters admit: an event for every request of the per-key
+	// burst (defaultKeyBurst), and a "published" frame for every publish of the
+	// conn's own burst (defaultConnPublishBurst). Every conn on a key draws on
+	// the per-key bucket, so the per-conn bursts below cannot exceed it between
+	// them. readPump handles a burst that is already in its socket buffer in one
+	// run, so on one CPU every frame of it would be queued before a subscriber's
+	// writePump got a turn; at 64 slots a 100-frame burst closed subscribers
+	// that were reading normally. Publish therefore also yields after each
+	// event, so writePumps drain between the frames of a burst, as far as each
+	// peer's socket takes the data.
 	// Each slot costs 24 bytes per conn whether it is used or not.
-	sendChanSize = 256
+	sendChanSize = 320
 
 	// sendQueueBytes is the byte bound: room for 256 frames of 4 KiB.
-	// Without it the larger frame bound would let one conn queue 256
-	// frames of the 64 KiB inbound cap, about 16 MiB.
+	// Without it the larger frame bound would let one conn queue 320
+	// frames of the 64 KiB inbound cap, about 20 MiB.
 	sendQueueBytes = 1 << 20
 
 	// sendUnmeteredFrames is how many frames the queue takes before
@@ -161,7 +163,8 @@ const (
 	defaultMaxFrameBytes      = 64 << 10
 
 	// Per-API-key rate, shared by all conns on the key and POST /v1/publish.
-	// sendChanSize has to stay above the burst.
+	// sendChanSize has to stay above this burst and defaultConnPublishBurst
+	// together.
 	defaultKeyRate  = 100
 	defaultKeyBurst = 200
 
@@ -200,14 +203,16 @@ func (l Limits) WithDefaults() Limits {
 }
 
 // sendQueueSlots is how many frames a conn's send queue holds: as many more
-// than the largest burst as sendChanSize is above the default key burst, and
-// never fewer than sendChanSize. That is the burst of the key or, if it is more,
-// all that one conn may send at once: a request the key refuses gets an answer
-// too, and every answer waits in this queue. It is not a flag, because a queue
-// shorter than the burst disconnects clients that are reading (see sendChanSize).
+// than the largest burst as sendChanSize is above the default one, and never
+// fewer than sendChanSize. That is the burst of the key or, if it is more, all
+// that one conn may send at once: a request the key refuses gets an answer too,
+// and every answer waits in this queue. The conn's own publishes count once
+// more, because one with a ref gets a "published" frame besides its event. It is
+// not a flag, because a queue shorter than the burst disconnects clients that
+// are reading (see sendChanSize).
 func (l Limits) sendQueueSlots() int {
-	burst := max(l.KeyBurst, l.ConnPublishBurst+l.controlBurst())
-	return max(sendChanSize, burst+sendChanSize-defaultKeyBurst)
+	burst := l.ConnPublishBurst + max(l.KeyBurst, l.ConnPublishBurst+l.controlBurst())
+	return max(sendChanSize, burst+sendChanSize-(defaultKeyBurst+defaultConnPublishBurst))
 }
 
 // controlBurst is how many subscribes and unsubscribes one conn may send at

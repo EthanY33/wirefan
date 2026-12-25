@@ -107,6 +107,23 @@ Return an empty string only when the user may not join, since it makes the clien
 
 The callback runs once per subscribe attempt, including automatic resubscribes. Each call has `authorizeTimeoutMs` to settle (default: the value of `ackTimeoutMs`, 10 s). Past that the attempt fails with `AuthorizeTimeoutError`: your `subscribe()` call rejects with it, a resubscribe after a reconnect reports it on `error` and retries, and a token that arrives late is discarded. Raise the option if your token endpoint can legitimately take longer.
 
+## Confirmed publishes
+
+`publish()` returns as soon as the message is on its way. If you need to know what became of it, `publishWithAck()` waits for the server's answer and resolves with the id of the event, which subscribers see as `ev.id`:
+
+```js
+const id = await client.publishWithAck("demo", { hello: "world" });
+```
+
+What each outcome means:
+
+- It resolves: the server accepted the message and handed it on. That does not mean that anyone received it, because delivery is still at-most-once.
+- It rejects with a `WirefanError`: the message was not published. `.code` says why, for example `RATE_LIMITED_CONN` or `NOT_SUBSCRIBED`. Each call gets its own answer, however many are waiting on one channel, and the refusal does not also go to the `error` event.
+- It rejects with `AckTimeoutError` (after `ackTimeoutMs`, default 10 s), or with `ConnectionClosedError` because the connection ended while the call was waiting: nobody knows whether the message was published. Publishing it again can deliver it twice, so put an id of your own in the data if that matters.
+- It rejects at once with `ConnectionClosedError` because the client is not connected: nothing was sent.
+
+The server has to be newer than 1.0.2. An older one publishes the message but never answers, so there every call times out.
+
 ## Publishing from your server
 
 Your server does not need this client to publish. One HTTP request does it, with the id and the secret of an API key:
@@ -123,7 +140,7 @@ const { id } = await res.json(); // the id that subscribers see as ev.id
 
 This works on every channel, also on `private-` and `presence-` ones, without a token and without subscribing. Do it only on your server, because the secret must never reach the browser. A `429` means that the API key is over its rate limit, which it shares with every client that connects with the same id; wait for the number of seconds in `Retry-After` and send it again. [docs/PROTOCOL.md](../../docs/PROTOCOL.md) section 13.1 has all the answers. The server has to be newer than 1.0.2.
 
-If only your server publishes, connect the browser with another key that may only listen. Everybody can read the key id in a page, and with the id of a key that has full access they can publish too. [docs/DEPLOY.md](../../docs/DEPLOY.md) section 6 ("A key that can only listen") has the steps. On such a key `publish()` gets `FORBIDDEN_SCOPE` on the `error` event.
+If only your server publishes, connect the browser with another key that may only listen. Everybody can read the key id in a page, and with the id of a key that has full access they can publish too. [docs/DEPLOY.md](../../docs/DEPLOY.md) section 6 ("A key that can only listen") has the steps. On such a key `publish()` gets `FORBIDDEN_SCOPE` on the `error` event, and `publishWithAck()` rejects with it.
 
 ## Events
 
@@ -141,11 +158,11 @@ Every `on()` returns an unsubscribe function. `reconnected` stays false on the f
 
 ## Errors
 
-Failures are typed: `WirefanError` (a server `error` frame; `.code` carries the server's code, e.g. `AUTH_FAILED`, `RATE_LIMITED`, `RESERVED_CHANNEL`), `ConnectionClosedError`, `AckTimeoutError`, `AuthorizeTimeoutError`, `ConfigurationError`. `subscribe()` rejects with the matching `WirefanError` when the server refuses, and so does `Subscription.unsubscribe()`; publish rejections (publish has no ack in the protocol) surface on the `error` event.
+Failures are typed: `WirefanError` (a server `error` frame; `.code` carries the server's code, e.g. `AUTH_FAILED`, `RATE_LIMITED`, `RESERVED_CHANNEL`), `ConnectionClosedError`, `AckTimeoutError`, `AuthorizeTimeoutError`, `ConfigurationError`. `subscribe()` rejects with the matching `WirefanError` when the server refuses, and so do `Subscription.unsubscribe()` and `publishWithAck()`; a refused `publish()` surfaces on the `error` event.
 
 Error routing depends on the server:
 
-- Servers that name the frame an error answers (the optional `op` and `channel` fields on `error` frames) are routed exactly: the error settles the pending `subscribe` or `unsubscribe` for that channel, and anything else (every publish rejection, or an operation that is no longer pending) goes to the `error` event. `WirefanError.op` and `WirefanError.channel` carry those fields, so you can tell which publish was refused. Channel names longer than 128 UTF-8 bytes are refused before anything is sent: `subscribe()` rejects and `publish()` throws a `WirefanError` with code `BAD_CHANNEL`, because the server leaves such names out of its error frames.
+- Servers that name the frame an error answers (the optional `op` and `channel` fields on `error` frames) are routed exactly: the error settles the pending `subscribe` or `unsubscribe` for that channel, or the `publishWithAck()` call it belongs to, and anything else (a refused `publish()`, or an operation that is no longer pending) goes to the `error` event. `WirefanError.op` and `WirefanError.channel` carry those fields, so you can tell on which channel a `publish()` was refused, but not which one if several were on their way there; use `publishWithAck()` for that. Channel names longer than 128 UTF-8 bytes are refused before anything is sent: `subscribe()` and `publishWithAck()` reject and `publish()` throws a `WirefanError` with code `BAD_CHANNEL`, because the server leaves such names out of its error frames.
 - Older servers send neither field. The client then falls back to attributing subscribe-class codes to the oldest in-flight subscribe; with many concurrent subscribes racing publishes, that attribution is heuristic (see `SUBSCRIBE_ERROR_CODES` in `src/index.ts`), and an unsubscribe the server refuses waits for its ack timeout.
 
 Two consequences worth knowing:

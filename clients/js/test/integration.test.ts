@@ -7,10 +7,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { tokenRoute } from "../examples/token-route.mjs";
 import { WirefanClient, WirefanError } from "../src/index.js";
+import { until } from "./fake-ws.js";
 import { readmeAuthorize, readmes, serveTokenRoute } from "./readme.js";
 import { TestServer, binary } from "./server.js";
 
-const server = new TestServer();
+// At the default rate a slow machine would earn back the publishes of a burst
+// while it still sends them, and no publish would be refused.
+const server = new TestServer({}, ["--conn-publish-rate=1"]);
 let baseUrl = "";
 let keyId = "";
 let keySecret = "";
@@ -140,6 +143,41 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
       );
       expect(err).toBeInstanceOf(WirefanError);
       expect((err as WirefanError).code).toBe("RESERVED_CHANNEL");
+    } finally {
+      client.close();
+    }
+  });
+
+  it("answers each publishWithAck() with the id of its event or with its refusal", async () => {
+    const { id: key } = await server.createKey("acks");
+    const client = new WirefanClient({ url: baseUrl, key, reconnect: false });
+    const received: [id: string, data: unknown][] = [];
+    const errors: Error[] = [];
+    client.on("error", (e) => errors.push(e));
+    try {
+      await client.connect();
+      await client.subscribe("itest-acks", (ev) => received.push([ev.id, ev.data]));
+      const id = await client.publishWithAck("itest-acks", "one");
+      await until(() => received.length > 0, "the event", 10_000);
+      expect(received).toEqual([[id, "one"]]);
+
+      // 50 more than one connection may publish at once.
+      received.length = 0;
+      const outcomes = await Promise.allSettled(
+        Array.from({ length: 150 }, (_, n) => client.publishWithAck("itest-acks", n)),
+      );
+      const accepted: typeof received = [];
+      const refused: unknown[] = [];
+      outcomes.forEach((o, n) =>
+        o.status === "fulfilled" ? accepted.push([o.value, n]) : refused.push(o.reason),
+      );
+      await until(() => received.length >= accepted.length, "the events", 10_000);
+      expect(received).toEqual(accepted);
+      expect(refused).not.toEqual([]);
+      for (const err of refused) {
+        expect(err).toMatchObject({ code: "RATE_LIMITED_CONN", op: "publish", channel: "itest-acks" });
+      }
+      expect(errors).toEqual([]);
     } finally {
       client.close();
     }

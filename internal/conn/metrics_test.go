@@ -114,7 +114,7 @@ func TestRateLimitedCounted(t *testing.T) {
 				}
 				var reply errorFrame
 				raw := nextFrame(c)
-				if err := json.Unmarshal(raw, &reply); err != nil || reply != (errorFrame{"error", tc.code, message, typ, "public-x"}) {
+				if err := json.Unmarshal(raw, &reply); err != nil || reply != (errorFrame{"error", tc.code, message, typ, "public-x", ""}) {
 					t.Errorf("got %s, want a %s error saying %q", raw, tc.code, message)
 				}
 				if tc.scope == "conn" && !c.keyIPLimit.Allow(c.keyIPBucket) {

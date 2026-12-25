@@ -414,6 +414,201 @@ func TestPublishRoundTrip(t *testing.T) {
 	}
 }
 
+// TestPublishAck covers the ref of a publish, with which a client asks what became
+// of it. An accepted publish gets one published frame with the ref and the id of
+// the event, a refused one an error with the ref. Without a ref, or with one that
+// does not count, everything is as it was before there was a ref.
+func TestPublishAck(t *testing.T) {
+	for name, newFanout := range map[string]func() fanout.Fanout{
+		"per-conn": fanout.NewPerConn,
+		"sharded":  func() fanout.Fanout { return fanout.NewShardedPool(4) },
+	} {
+		t.Run("accepted/"+name, func(t *testing.T) {
+			f := newFanout()
+			t.Cleanup(func() { _ = f.Close() })
+			d := Deps{
+				Registry:      registry.NewSyncMap(),
+				SigningSecret: "test-signing-secret",
+				Fanout:        f,
+				RateLimit:     budget(t, 100),
+				Policy:        PolicyDisconnect{},
+				Hub:           hub.New(),
+			}
+			pub, sub := ready(t, dialPipe(t, d)), ready(t, dialPipe(t, d))
+			join(t, pub, "public-x")
+			join(t, sub, "public-x")
+
+			// received returns the event of a publish and whatever else c gets before
+			// the answer to one more request. For the publisher that is all there is,
+			// because its requests are answered in order. Only the event can come after
+			// that answer: a worker of the sharded pool sends it.
+			received := func(c *websocket.Conn) (event map[string]any, others []map[string]any) {
+				t.Helper()
+				sendJSON(t, c, map[string]any{"type": "unsubscribe", "channel": "public-none"})
+				for answered := false; event == nil || !answered; {
+					switch got := readJSON(t, c); {
+					case got["type"] == "event" && event == nil:
+						event = got
+					case got["type"] == "unsubscribed" && !answered:
+						answered = true
+					default:
+						others = append(others, got)
+					}
+				}
+				return event, others
+			}
+			// The publish without a ref comes second. If the first brings the subscriber
+			// a frame too many, that one is there before the event of the second.
+			for _, ref := range []string{"p-17", ""} {
+				msg := map[string]any{"type": "publish", "channel": "public-x", "data": 1}
+				if ref != "" {
+					msg["ref"] = ref
+				}
+				sendJSON(t, pub, msg)
+				own, acks := received(pub)
+				event, others := received(sub)
+				if len(others) != 0 {
+					t.Errorf("ref %q: the subscriber also got %+v", ref, others)
+				}
+				if !maps.Equal(own, event) {
+					t.Errorf("ref %q: the publisher got the event %+v and the subscriber %+v", ref, own, event)
+				}
+				var want []map[string]any
+				if ref != "" {
+					want = []map[string]any{{"type": "published", "channel": "public-x", "ref": ref, "id": event["id"]}}
+				}
+				if !slices.EqualFunc(acks, want, maps.Equal) {
+					t.Errorf("ref %q: the publisher also got %+v, want %+v", ref, acks, want)
+				}
+			}
+		})
+	}
+
+	// onX returns a conn on "public-x" that is inside every limit. It has no socket,
+	// because handle never touches it. say hands one a message and returns the
+	// answers.
+	onX := func(t *testing.T) *Conn {
+		t.Helper()
+		reg := registry.NewSyncMap()
+		ch := reg.GetOrCreate("public-x")
+		c := &Conn{
+			apiKeyID:    "test-key",
+			send:        newSendQueue(),
+			registry:    reg,
+			fanout:      fanout.NewPerConn(),
+			rateLimit:   budget(t, 100),
+			connRate:    rate.NewLimiter(rate.Inf, 0),
+			controlRate: rate.NewLimiter(rate.Inf, 0),
+			policy:      PolicyDisconnect{},
+			subs:        map[string]*registry.Channel{"public-x": ch},
+			limits:      Limits{}.WithDefaults(),
+		}
+		if err := hub.Subscribe(ch, c, 1); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	say := func(t *testing.T, c *Conn, typ, channel string, ref any) (answers []map[string]any) {
+		t.Helper()
+		msg, err := json.Marshal(map[string]any{"type": typ, "channel": channel, "ref": ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.handle(context.Background(), msg)
+		for raw := nextFrame(c); raw != nil; raw = nextFrame(c) {
+			var answer map[string]any
+			if err := json.Unmarshal(raw, &answer); err != nil {
+				t.Fatalf("unmarshal %q: %v", raw, err)
+			}
+			if answer["type"] != "event" && len(raw) > 1024 {
+				t.Errorf("a frame that is not an event is %d bytes, over 1 KiB: %s", len(raw), raw)
+			}
+			answers = append(answers, answer)
+		}
+		return answers
+	}
+
+	no := false
+	for _, tc := range []struct {
+		code, channel, ref string
+		refuse             func(*Conn) // what makes the conn refuse it, if not the channel
+	}{
+		{"BAD_CHANNEL", "bad\x01name", "p-17", nil},
+		// The longest error there is: each of these bytes takes six in JSON, and
+		// each of the ref's takes two.
+		{"BAD_CHANNEL", strings.Repeat("\x01", 128), strings.Repeat(`"`, 64), nil},
+		{"RESERVED_CHANNEL", "_internal", "p-17", nil},
+		{"FORBIDDEN_SCOPE", "public-x", "p-17", func(c *Conn) { c.scopes = &auth.Scopes{Publish: &no, ChannelPrefixes: []string{"y"}} }},
+		{"NOT_SUBSCRIBED", "public-y", "p-17", nil},
+		{"RATE_LIMITED_CONN", "public-x", "p-17", func(c *Conn) { c.connRate, c.controlRate = rate.NewLimiter(0, 0), rate.NewLimiter(0, 0) }},
+		{"RATE_LIMITED", "public-x", "p-17", func(c *Conn) { c.rateLimit = budget(t, 0) }},
+	} {
+		t.Run(fmt.Sprintf("refused/%s/%d-byte channel", tc.code, len(tc.channel)), func(t *testing.T) {
+			c := onX(t)
+			if tc.refuse != nil {
+				tc.refuse(c)
+			}
+			got := say(t, c, "publish", tc.channel, tc.ref)
+			if len(got) != 1 {
+				t.Fatalf("a refused publish got %+v, want one error", got)
+			}
+			wantError(t, got[0], tc.code, "publish", tc.channel)
+			if got[0]["ref"] != tc.ref {
+				t.Errorf("the refusal has ref %v, want %q", got[0]["ref"], tc.ref)
+			}
+			// Only a publish has a ref. On the others it is a field that nobody knows.
+			for _, typ := range []string{"subscribe", "unsubscribe"} {
+				for _, answer := range say(t, c, typ, tc.channel, tc.ref) {
+					if ref, ok := answer["ref"]; ok {
+						t.Errorf("the answer to %s has ref %v, want none: %+v", typ, ref, answer)
+					}
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		ref    any
+		counts bool
+	}{
+		{"1 byte", "p", true},
+		{"64 bytes", strings.Repeat("\u00e9", 32), true},
+		{"65 bytes", strings.Repeat("a", 65), false},
+		{"66 bytes in 33 characters", strings.Repeat("\u00e9", 33), false},
+		{"empty", "", false},
+		{"number", 5, false},
+		{"null", nil, false},
+		{"object", map[string]any{"id": "p-17"}, false},
+		{"control character", "p\n17", false},
+		{"DEL", "p\x7f17", false},
+	} {
+		t.Run("ref/"+tc.name, func(t *testing.T) {
+			c := onX(t)
+			got := say(t, c, "publish", "public-x", tc.ref)
+			if len(got) == 0 || got[0]["type"] != "event" {
+				t.Fatalf("the publish got %+v, want its event first", got)
+			}
+			var want []map[string]any
+			if tc.counts {
+				want = []map[string]any{{"type": "published", "channel": "public-x", "ref": tc.ref, "id": got[0]["id"]}}
+			}
+			if !slices.EqualFunc(got[1:], want, maps.Equal) {
+				t.Errorf("after the event came %+v, want %+v", got[1:], want)
+			}
+
+			refused := say(t, c, "publish", "public-y", tc.ref)
+			if len(refused) != 1 {
+				t.Fatalf("a refused publish got %+v, want one error", refused)
+			}
+			wantError(t, refused[0], "NOT_SUBSCRIBED", "publish", "public-y")
+			if ref, ok := refused[0]["ref"]; ok != tc.counts || tc.counts && ref != tc.ref {
+				t.Errorf("the refusal has ref %v (%t), want it echoed: %t", ref, ok, tc.counts)
+			}
+		})
+	}
+}
+
 func TestSlowConsumerDisconnects(t *testing.T) {
 	conns := newSharedEnvConns(t, PolicyDisconnect{}, 2)
 	pub, slow := conns[0], conns[1]
@@ -734,6 +929,72 @@ func TestAdmittedBurstKeepsReadersConnected(t *testing.T) {
 	}
 	if lost != 0 {
 		t.Fatalf("%d of %d reading conns did not get a burst the rate limits admit", lost, len(conns))
+	}
+}
+
+// countTypes reads frames off c until done has seen enough of them and returns how
+// many came of each type. The deadline only ends a test that has already failed.
+func countTypes(t *testing.T, c *websocket.Conn, done func(got map[string]int) bool) map[string]int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	got := map[string]int{}
+	for !done(got) {
+		_, raw, err := c.Read(ctx)
+		var frame struct{ Type string }
+		if err == nil {
+			err = json.Unmarshal(raw, &frame)
+		}
+		if err != nil {
+			t.Errorf("after the frames %v: %v", got, err)
+			return got
+		}
+		got[frame.Type]++
+	}
+	return got
+}
+
+// TestAdmittedBurstWithAcksKeepsPublisherConnected: with a ref, every publish of a
+// conn brings it two frames, the event and the ack. One that is reading must get
+// all of them, and the events of everybody else on its key, and stay connected.
+func TestAdmittedBurstWithAcksKeepsPublisherConnected(t *testing.T) {
+	// One P, as in TestAdmittedBurstKeepsReadersConnected.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const own, others = defaultConnPublishBurst, 90
+	conns := newSharedEnvConns(t, PolicyDisconnect{}, 2)
+	pub, other := conns[0], conns[1]
+	join(t, pub, "public-burst")
+	join(t, other, "public-burst")
+
+	// Each conn sends n publishes and one more request, whose answer comes after
+	// every ack, and reads as fast as frames arrive.
+	burst := func(c *websocket.Conn, n int, publish string) (got map[string]int) {
+		var writing sync.WaitGroup
+		writing.Go(func() {
+			for i := 0; i <= n; i++ {
+				msg := publish
+				if i == n {
+					msg = `{"type":"unsubscribe","channel":"public-none"}`
+				}
+				if err := c.Write(context.Background(), websocket.MessageText, []byte(msg)); err != nil {
+					t.Errorf("request %d: %v", i, err)
+					return
+				}
+			}
+		})
+		defer writing.Wait()
+		return countTypes(t, c, func(got map[string]int) bool { return got["event"] == own+others && got["unsubscribed"] == 1 })
+	}
+	var running sync.WaitGroup
+	running.Go(func() { burst(other, others, `{"type":"publish","channel":"public-burst","data":1}`) })
+	got := burst(pub, own, `{"type":"publish","channel":"public-burst","data":1,"ref":"p-17"}`)
+	running.Wait()
+	if want := (map[string]int{"event": own + others, "published": own, "unsubscribed": 1}); !maps.Equal(got, want) {
+		t.Errorf("the publisher got %v, want %v", got, want)
+	}
+	if got := ask(t, pub, "unsubscribe", "public-none"); got["type"] != "unsubscribed" {
+		t.Errorf("after the burst the publisher got %+v, want the answer to its next request", got)
 	}
 }
 

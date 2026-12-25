@@ -20,7 +20,10 @@ Specified in [`PROTOCOL.md`](PROTOCOL.md).
 
 - The `/v1/connect` endpoint and the `connected.version` value `"v1"`.
 - Frame types and their fields: `connected`, `subscribe`, `subscribed`,
-  `unsubscribe`, `unsubscribed`, `publish`, `event`, `error`.
+  `unsubscribe`, `unsubscribed`, `publish`, `published`, `event`, `error`.
+  `published` and the optional `ref` of `publish` and `error`
+  (`PROTOCOL.md` §5.7) are additive in a minor release: a client that sends
+  no `ref` never gets either.
 - Error `code` values and WebSocket close codes. New codes such as
   `BAD_FRAME` (binary inbound frames refused per `PROTOCOL.md` §2) and
   `FORBIDDEN_SCOPE` (only for an API key that was created with `scopes`,
