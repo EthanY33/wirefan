@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -225,7 +227,7 @@ func TestConfiguredLimits(t *testing.T) {
 // TestRunAppliesLimits looks inside a running conn for what a client cannot see
 // from outside without a stopwatch: the rates, and the two sizes that follow
 // from a limit instead of being one. A server that sets no limit has to have
-// exactly what 1.0 had, which is written out here.
+// exactly the rates 1.0 had, which are written out here.
 func TestRunAppliesLimits(t *testing.T) {
 	type buckets struct {
 		publishRate  rate.Limit
@@ -239,17 +241,17 @@ func TestRunAppliesLimits(t *testing.T) {
 		limits Limits
 		want   buckets
 	}{
-		{"none set", Limits{}, buckets{50, 100, 20, 64, 256}},
+		{"none set", Limits{}, buckets{50, 100, 20, 64, 320}},
 		{
 			"raised",
 			Limits{KeyBurst: 1000, ConnPublishRate: 500, ConnPublishBurst: 600, MaxChannelsPerConn: 300},
-			buckets{500, 600, 20, 300, 1056},
+			buckets{500, 600, 20, 300, 1620},
 		},
 		// The two that follow never drop below what they are by default.
 		{
 			"lowered",
 			Limits{KeyBurst: 10, ConnPublishRate: 5, ConnPublishBurst: 6, MaxChannelsPerConn: 3},
-			buckets{5, 6, 20, 64, 256},
+			buckets{5, 6, 20, 64, 320},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -314,28 +316,81 @@ func TestSendQueueFollowsLimits(t *testing.T) {
 		}
 	})
 
-	// The key admits about 200 of these requests, but each one gets an answer. The
-	// client reads the first after it has sent the last, so the queue has to hold
-	// them all.
+	// A conn that publishes with a ref gets an ack next to each of its own events,
+	// and the events of everybody else on its key as well. This one reads nothing
+	// until all of them have been sent to it.
+	for name, limits := range map[string]Limits{
+		"default limits": {},
+		"raised limits":  {KeyBurst: 1000, ConnPublishBurst: 600},
+	} {
+		t.Run("a stalled publisher survives the largest burst with its acks/"+name, func(t *testing.T) {
+			setWriteDeadline(t, time.Hour) // only a full queue may end the conn here
+			setKeepalive(t, time.Hour, time.Hour)
+			l := limits.WithDefaults()
+			d := Deps{
+				Registry:      registry.NewSyncMap(),
+				SigningSecret: "test-signing-secret",
+				Fanout:        fanout.NewPerConn(),
+				RateLimit:     budget(t, l.KeyBurst+3), // the burst, two subscribes and an unsubscribe
+				Policy:        PolicyDisconnect{},
+				Hub:           hub.New(),
+				Limits:        limits,
+			}
+			pub, other := ready(t, dialPipe(t, d)), ready(t, dialPipe(t, d))
+			join(t, pub, "public-x")
+			join(t, other, "public-x")
+
+			others := l.KeyBurst - l.ConnPublishBurst
+			if got := flood(t, other, "publish", "public-x", others); got["event"] != others {
+				t.Fatalf("%d publishes of another conn got %v, want an event for each", others, got)
+			}
+			for i := 0; i < l.ConnPublishBurst; i++ {
+				sendJSON(t, pub, map[string]any{"type": "publish", "channel": "public-x", "ref": "p-17"})
+			}
+			// The answer to this one is the last frame.
+			sendJSON(t, pub, map[string]any{"type": "unsubscribe", "channel": "public-none"})
+
+			got := countTypes(t, pub, func(got map[string]int) bool { return got["unsubscribed"] != 0 })
+			if want := (map[string]int{"event": l.KeyBurst, "published": l.ConnPublishBurst, "unsubscribed": 1}); !maps.Equal(got, want) {
+				t.Errorf("the publisher got %v, want %v", got, want)
+			}
+		})
+	}
+
+	// The key admits about 200 of these requests, but each one gets an answer, and
+	// each publish that it admits brings its event as well. The client reads the
+	// first after it has sent the last, so the queue has to hold them all.
 	t.Run("answers all that one conn may send at once", func(t *testing.T) {
 		setWriteDeadline(t, time.Hour) // only a full queue may lose an answer here
 		const channels, publishes = 1000, 600
 		nc, br := rawPipe(t, Limits{MaxChannelsPerConn: channels, ConnPublishBurst: publishes})
 		rawSubscribe(t, nc, br, "public-x")
 		for i := 0; i < channels+publishes; i++ {
-			typ := "subscribe"
-			if i >= channels {
-				typ = "publish"
+			request := `{"type":"publish","channel":"public-x","ref":"p-17"}`
+			if i >= publishes {
+				request = `{"type":"subscribe","channel":"public-x"}`
 			}
-			if err := writeRawFrame(nc, 0x1, []byte(`{"type":"`+typ+`","channel":"public-x"}`)); err != nil {
+			if err := writeRawFrame(nc, 0x1, []byte(request)); err != nil {
 				t.Fatalf("request %d: %v", i+1, err)
 			}
 		}
 		_ = nc.SetReadDeadline(time.Now().Add(20 * time.Second)) // before the first ping
-		for i := 0; i < channels+publishes; i++ {
-			if _, _, err := readRawFrame(br); err != nil {
-				t.Fatalf("%d requests got %d answers: %v", channels+publishes, i, err)
+		got := map[string]int{}
+		for answers := 0; answers < channels+publishes; {
+			_, raw, err := readRawFrame(br)
+			var frame struct{ Type string }
+			if err == nil {
+				err = json.Unmarshal(raw, &frame)
 			}
+			if err != nil {
+				t.Fatalf("%d requests got %d answers, all frames: %v: %v", channels+publishes, answers, got, err)
+			}
+			if got[frame.Type]++; frame.Type != "event" {
+				answers++
+			}
+		}
+		if got["event"] == 0 || got["event"] != got["published"] {
+			t.Errorf("got %v, want an ack for every event and some of both", got)
 		}
 	})
 

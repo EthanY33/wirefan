@@ -192,13 +192,14 @@ numbers do not).
      charges the per-conn publish bucket, then the shared ones (`allowKey`),
      and ends in `Publish`, which counts the event, encodes it with
      `marshalFrame` (ULID `id`, no HTML escaping) and calls
-     `Fanout.Broadcast`.
+     `Fanout.Broadcast`. If the publish has a `ref` (`publishRef`), the
+     publisher then gets a `published` frame with that `id`.
    - `unsubscribe` → `handleUnsubscribe`. Charges the same buckets as
      subscribe, drops the subscription and acks.
 
-   Errors answering these three frames carry `op` and `channel`
-   (`sendOpError`; `channel` is left out when it is over 128 bytes).
-   `BAD_JSON` and `BAD_TYPE` carry neither.
+   Errors answering these three frames carry `op` and `channel`, and the
+   `ref` of a publish (`sendOpError`; `channel` is left out when it is over
+   128 bytes). `BAD_JSON` and `BAD_TYPE` carry none of them.
 
    An app server can also publish without a connection.
    `internal/server/rest.go: publish` (`POST /v1/publish`) checks the key's
@@ -380,7 +381,7 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   503, not 401, on /v1/connect and /v1/auth/sign.
 - `internal/conn/handler_test.go`: protocol message dispatch, tokens, key
   scopes, limits, slow readers under each policy, error-frame `op`/`channel`,
-  payloads not inflated by escaping.
+  the answer to a publish with a `ref`, payloads not inflated by escaping.
 - `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
   messages into `handle`, on a key with full access and on one that may only
   listen, and the rules for every frame that comes out.

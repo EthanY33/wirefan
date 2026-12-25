@@ -695,3 +695,121 @@ describe("publish", () => {
     c.close();
   });
 });
+
+describe("publishWithAck", () => {
+  /** A connected client. The fake server answers no publish by itself. */
+  async function connected(
+    extra: Parameters<typeof makeClient>[1] = {},
+  ): Promise<{ h: FakeWSHarness; c: WirefanClient; errors: Error[] }> {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => autoAccept(ws, "S");
+    const c = makeClient(h, extra);
+    const errors: Error[] = [];
+    c.on("error", (e) => errors.push(e));
+    await c.connect();
+    return { h, c, errors };
+  }
+
+  function sentRefs(h: FakeWSHarness): unknown[] {
+    return h.current.sentFrames().map((f) => f.ref);
+  }
+
+  const refusal = {
+    type: "error",
+    code: "RATE_LIMITED_CONN",
+    message: "too many publishes on this connection",
+    op: "publish",
+    channel: "demo",
+  };
+
+  it("resolves each call with the id of its own event, in whatever order the answers come", async () => {
+    const { h, c } = await connected();
+    const first = c.publishWithAck("demo", { n: 1 });
+    const second = c.publishWithAck("demo", { n: 2 });
+    const [a, b] = sentRefs(h);
+    expect(a).not.toBe(b);
+    expect(h.current.sentFrames()).toEqual([
+      { type: "publish", channel: "demo", data: { n: 1 }, ref: a },
+      { type: "publish", channel: "demo", data: { n: 2 }, ref: b },
+    ]);
+
+    h.current.serverSend({ type: "published", channel: "demo", ref: b, id: "ID2" });
+    h.current.serverSend({ type: "published", channel: "demo", ref: a, id: "ID1" });
+    expect(await Promise.all([first, second])).toEqual(["ID1", "ID2"]);
+    c.close();
+  });
+
+  it("rejects only the call that was refused, and does not report it as an error event too", async () => {
+    const { h, c, errors } = await connected();
+    const first = c.publishWithAck("demo", 1);
+    const second = c.publishWithAck("demo", 2);
+    const [a, b] = sentRefs(h);
+
+    h.current.serverSend({ ...refusal, ref: b });
+    await expect(second).rejects.toMatchObject({
+      name: "WirefanError",
+      code: "RATE_LIMITED_CONN",
+      op: "publish",
+      channel: "demo",
+    });
+    h.current.serverSend({ type: "published", channel: "demo", ref: a, id: "ID1" });
+    expect(await first).toBe("ID1");
+    expect(errors).toEqual([]);
+    c.close();
+  });
+
+  it("ignores an answer with a ref it does not know", async () => {
+    const { h, c, errors } = await connected();
+    const call = c.publishWithAck("demo", 1);
+    h.current.serverSend({ type: "published", channel: "demo", ref: "other", id: "ID2" });
+    expect(errors).toEqual([]);
+    // A refusal that belongs to no call is reported, like that of a publish().
+    h.current.serverSend({ ...refusal, ref: "other" });
+    h.current.serverSend(refusal);
+    expect(errors).toMatchObject([{ code: "RATE_LIMITED_CONN" }, { code: "RATE_LIMITED_CONN" }]);
+
+    h.current.serverSend({ type: "published", channel: "demo", ref: sentRefs(h)[0], id: "ID1" });
+    expect(await call).toBe("ID1");
+    c.close();
+  });
+
+  it("times out when no answer comes, and ignores one that comes later", async () => {
+    const { h, c, errors } = await connected({ ackTimeoutMs: 20 });
+    await expect(c.publishWithAck("demo", 1)).rejects.toBeInstanceOf(AckTimeoutError);
+    h.current.serverSend({ type: "published", channel: "demo", ref: sentRefs(h)[0], id: "ID1" });
+    expect(errors).toEqual([]);
+    expect(c.state).toBe("connected");
+    c.close();
+  });
+
+  it.each([
+    ["the connection drops", (h: FakeWSHarness) => h.current.serverClose(1006)],
+    ["the client closes", (_: FakeWSHarness, c: WirefanClient) => c.close()],
+  ])("rejects every call that waits when %s", async (_, end) => {
+    const { h, c, errors } = await connected();
+    const calls = [c.publishWithAck("demo", 1), c.publishWithAck("demo", 2)];
+    end(h, c);
+    for (const call of calls) {
+      await expect(call).rejects.toBeInstanceOf(ConnectionClosedError);
+    }
+    expect(errors).toEqual([]);
+    c.close();
+  });
+
+  it("rejects instead of throwing when it cannot send, and sends nothing", async () => {
+    const idle = makeClient(new FakeWSHarness());
+    await expect(idle.publishWithAck("demo", 1)).rejects.toBeInstanceOf(ConnectionClosedError);
+    idle.close();
+
+    const { h, c } = await connected();
+    await expect(c.publishWithAck("x".repeat(129), 1)).rejects.toMatchObject({
+      code: "BAD_CHANNEL",
+      op: "publish",
+    });
+    const circular: { self?: unknown } = {};
+    circular.self = circular;
+    await expect(c.publishWithAck("demo", circular)).rejects.toBeInstanceOf(TypeError);
+    expect(h.current.sent).toEqual([]);
+    c.close();
+  });
+});

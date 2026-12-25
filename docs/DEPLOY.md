@@ -1047,9 +1047,12 @@ What raising one costs:
   `wirefan_conn_closed_total{reason="slow_consumer"}` (section 9) shows it.
 - **`--key-burst`, or `--conn-publish-burst` and `--max-channels-per-conn`
   together.** The send buffer of each connection grows with the larger of the
-  two, so that a burst does not disconnect clients that are reading and every
-  request gets its answer. Every request above 200 costs 24 bytes per open
-  connection, used or not: about 100 KB for each connection at 4096. The
+  two, and once more with `--conn-publish-burst`, because a publish can bring
+  its sender two messages. So a burst does not disconnect clients that are
+  reading, and every request gets its answer. Every request above the default
+  costs 24 bytes per open connection, used or not, and up to 48 for
+  `--conn-publish-burst`. At 4096 that is about 100 KB for each connection, or
+  200 KB for `--conn-publish-burst`. The
   buffer still takes no more than 1 MiB once 64 messages are waiting.
 - **`--max-channels-per-conn` above `--key-burst`.** A client that
   reconnects and rejoins all of its channels at once gets `RATE_LIMITED` for
@@ -1093,9 +1096,9 @@ stayed connected, with messages up to 20 seconds old under `drop-oldest` and
 up to 40 under `drop-newest`, and clients that read 30 KB did not. A proxy
 that buffers more moves that limit up.
 
-`drop-oldest` can also drop the answer to a subscribe or unsubscribe.
-`@wirefan/client` treats that as a timeout; another client needs one of its
-own.
+`drop-oldest` can also drop the answer to a subscribe, an unsubscribe or a
+publish with a `ref`. `@wirefan/client` treats that as a timeout; another
+client needs one of its own.
 
 ---
 

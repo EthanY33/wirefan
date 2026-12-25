@@ -158,7 +158,7 @@ so the same binary benchmarks both strategies:
 A publish is rate-limited per API key and, on a WebSocket, per connection. It
 is stamped with a ULID and copied into the send buffer of every subscriber on
 the channel.
-Each connection has its own write pump and send buffer (256 messages by
+Each connection has its own write pump and send buffer (320 messages by
 default, and no more than 1 MiB once it holds 64), so one slow reader cannot
 delay the others: when its buffer fills it is disconnected (with close code
 1008 when its socket still accepts one) and everyone else keeps receiving.

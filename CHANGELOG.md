@@ -81,6 +81,19 @@ exactly what that covers.
   `presence-` channels too and answers `202` with the id of the event. Of the
   rate limits only the one of the API key applies, and above it the answer is
   `429`. Section 13.1 of `docs/PROTOCOL.md` has all the answers.
+- A client can ask for an answer when it publishes on a WebSocket. It adds a
+  `ref`, a string of its own choice, to the `publish` frame. If the server
+  accepts the publish, only that client gets the new `published` frame with
+  the `ref` and the id of the event. If not, the `error` frame has the `ref`.
+  Before, a successful publish got no answer, and of two publishes to one
+  channel nobody could tell which one an error was about. Nothing changes for
+  a client that sends no `ref`. Section 5.7 of `docs/PROTOCOL.md` has the
+  rules.
+- JavaScript client: `publishWithAck(channel, data)` publishes, waits for that
+  answer and resolves with the id of the event, or rejects with the reason why
+  that publish was refused. `publish()` works as before. Against a server up
+  to 1.0.2 the call always times out, although the message goes out.
+  `clients/js/README.md` says what each outcome means.
 - `WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` limit how much of one API
   key's message budget a single client address may use, so one visitor cannot
   use up a key that many people share, such as a public demo key. The address
@@ -181,7 +194,7 @@ exactly what that covers.
   `wirefan_upgrade_rejected_total` under `reason="store_error"` instead of
   `reason="bad_key"`. Unknown and revoked keys still get `401`. Clients
   should retry a `503` with backoff. See `docs/PROTOCOL.md`.
-- The per-connection send queue holds 256 messages instead of 64, and once
+- The per-connection send queue holds 320 messages instead of 64, and once
   it holds 64 it accepts another only while the queued bytes stay within
   1 MiB. The first 64 messages are accepted at any size, so the most one
   connection can queue is still 64 messages of 64 KiB, about 4 MiB.

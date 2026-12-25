@@ -37,12 +37,14 @@ func ValidateChannelName(name string) error {
 	if len(name) > maxChannelNameLen {
 		return fmt.Errorf("channel name exceeds %d bytes", maxChannelNameLen)
 	}
-	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
-			return errors.New("channel name contains control character")
-		}
+	if hasControlChar(name) {
+		return errors.New("channel name contains control character")
 	}
 	return nil
+}
+
+func hasControlChar(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
 type incoming struct {
@@ -50,6 +52,25 @@ type incoming struct {
 	Channel string          `json:"channel"`
 	Token   string          `json:"token,omitempty"`
 	Data    json.RawMessage `json:"data,omitempty"`
+	Ref     json.RawMessage `json:"ref,omitempty"` // raw, so that no type of ref makes the message malformed
+}
+
+// Cap on the byte length of a publish's ref, which the answer repeats.
+const maxRefLen = 64
+
+// publishRef returns the ref of a publish, a string the client chose to get an
+// answer and to recognize it, or "" if there is none. A ref that is not a string,
+// is longer than maxRefLen or has a control character counts as none. It does
+// not refuse the publish, because servers up to 1.0.2 ignored the field.
+func (msg incoming) publishRef() string {
+	if msg.Type != "publish" || len(msg.Ref) == 0 {
+		return ""
+	}
+	var ref string
+	if json.Unmarshal(msg.Ref, &ref) != nil || len(ref) > maxRefLen || hasControlChar(ref) {
+		return ""
+	}
+	return ref
 }
 
 // Channel-name ACLs.
@@ -253,7 +274,12 @@ func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
 	if !c.allowKey(msg, "too many publishes for this API key") {
 		return
 	}
-	Publish(ctx, c.fanout, ch, msg.Channel, msg.Data)
+	id := Publish(ctx, c.fanout, ch, msg.Channel, msg.Data)
+	if ref := msg.publishRef(); ref != "" {
+		// This says that the fanout has the event, not that anybody received it.
+		b := marshalFrame(map[string]string{"type": "published", "channel": msg.Channel, "ref": ref, "id": id})
+		c.send.offer(b) // dropped when the queue is full
+	}
 }
 
 // Publish sends data to the subscribers of ch, the channel called name, and
@@ -370,19 +396,21 @@ func (c *Conn) sendAck(typ, channel string) {
 	c.send.offer(b) // dropped when the queue is full
 }
 
-// errorFrame is the wire shape of every error. Op and Channel are set only
+// errorFrame is the wire shape of every error. Op, Channel and Ref are set only
 // when the error answers a subscribe, unsubscribe or publish frame: Op is
-// that frame's type and Channel the channel exactly as the client sent it,
-// so a client can match the error to the request that caused it. Both are
-// omitted for BAD_JSON, BAD_TYPE and BAD_FRAME, and Channel is omitted when
-// the frame had none or its channel is longer than maxChannelNameLen (see
-// sendOpError). Clients ignore unknown fields, so this is additive within v1.
+// that frame's type, Channel the channel exactly as the client sent it and Ref
+// the ref of a publish (see publishRef), so a client can match the error to the
+// request that caused it. All are omitted for BAD_JSON, BAD_TYPE and BAD_FRAME,
+// and Channel is omitted when the frame had none or its channel is longer than
+// maxChannelNameLen (see sendOpError). Clients ignore unknown fields, so this is
+// additive within v1.
 type errorFrame struct {
 	Type    string `json:"type"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Op      string `json:"op,omitempty"`
 	Channel string `json:"channel,omitempty"`
+	Ref     string `json:"ref,omitempty"`
 }
 
 // sendError sends an error that answers no particular request (BAD_JSON,
@@ -395,10 +423,10 @@ func (c *Conn) sendError(code, message string) {
 // publish frame. A channel longer than maxChannelNameLen is not echoed. Such
 // a name cannot be a real channel, and echoing it let one 64 KiB frame queue
 // a 64 KiB error with no rate limit, 64 deep per conn (up to 384 KiB before
-// marshalFrame stopped HTML-escaping). With the cap an error frame stays
-// under 1 KiB.
+// marshalFrame stopped HTML-escaping). With the cap, and maxRefLen for the ref,
+// an error frame stays under 1 KiB.
 func (c *Conn) sendOpError(msg incoming, code, message string) {
-	f := errorFrame{Type: "error", Code: code, Message: message, Op: msg.Type}
+	f := errorFrame{Type: "error", Code: code, Message: message, Op: msg.Type, Ref: msg.publishRef()}
 	if len(msg.Channel) <= maxChannelNameLen {
 		f.Channel = msg.Channel
 	}

@@ -181,6 +181,7 @@ order of fields within an object is not significant.
 | `subscribed`  | Server → Client | n/a                     |
 | `unsubscribed`| Server → Client | n/a                     |
 | `event`       | Server → Client | n/a                     |
+| `published`   | Server → Client | n/a                     |
 | `error`       | Server → Client | No                      |
 | `subscribe`   | Client → Server | No                      |
 | `unsubscribe` | Client → Server | No                      |
@@ -253,7 +254,8 @@ Acknowledges an unsubscribe, whether or not the client was subscribed
 {
   "type": "publish",
   "channel": "private-room42",
-  "data": { "msg": "hello", "from": "alice" }
+  "data": { "msg": "hello", "from": "alice" },
+  "ref": "p-17"
 }
 ```
 
@@ -261,11 +263,43 @@ Acknowledges an unsubscribe, whether or not the client was subscribed
 | --------- | --------- | -------------------------------------------- |
 | `channel` | string    | The publisher MUST be subscribed first (`NOT_SUBSCRIBED` otherwise). |
 | `data`    | any JSON  | Delivered to subscribers as `event.data` (§5.8). If absent, subscribers receive `null`. |
+| `ref`     | string    | Optional. Asks the server to confirm this publish. 1 to 64 bytes, without C0 control characters or DEL (U+007F). Any other value is treated as if the field were absent. |
 
-A successful publish is not acknowledged; a refused one gets an `error`
-frame with `"op": "publish"`. Because a publisher must be subscribed to
-the channel, it receives its own `event` like every other subscriber (the
-server does no echo suppression).
+A refused publish gets an `error` frame with `"op": "publish"`. A
+successful one is not acknowledged unless it has a `ref`. Because a
+publisher must be subscribed to the channel, it receives its own `event`
+like every other subscriber (the server does no echo suppression).
+
+A successful publish with a `ref` is confirmed to the publisher, and to
+nobody else, with this frame:
+
+```json
+{
+  "type": "published",
+  "channel": "private-room42",
+  "ref": "p-17",
+  "id": "01HKQ8M9F7XPQVJZ4YCZ7G3W2A"
+}
+```
+
+| Field     | Type      | Notes                                        |
+| --------- | --------- | -------------------------------------------- |
+| `channel` | string    | The channel of the publish.                  |
+| `ref`     | string    | The `ref` of the publish.                    |
+| `id`      | string    | The `id` of its `event`, the same for every subscriber (§5.8). |
+
+A refused one gets its `error` frame with the same `ref` (§5.9). The server
+only repeats a `ref`, so a client that has several publishes on the way
+should give each its own.
+
+* `published` means that the server accepted the publish and handed the
+  event on. It does not say that any subscriber received it (§10).
+* It can arrive before or after the publisher's own `event`.
+* The answer is lost if the connection ends first or the send buffer is full
+  (§11), and a server up to 1.0.2 ignores `ref`. A client therefore needs a
+  timeout, after which it does not know whether the event went out.
+  Publishing it again can deliver it twice. If that matters, put an id of
+  your own in `data`.
 
 An app server can publish without a WebSocket, and without subscribing,
 with `POST /v1/publish` (§13.1).
@@ -312,10 +346,12 @@ publish that produced it. An absent `data` field is sent as `null`.
 | `message` | string | Human-readable text. Match on `code`, not on this. |
 | `op`      | string | Optional. `"subscribe"`, `"unsubscribe"` or `"publish"` when the error answers a client frame of that type. Every error answering such a frame carries it; `BAD_JSON`, `BAD_TYPE` and `BAD_FRAME` do not. |
 | `channel` | string | Optional. The channel exactly as the client sent it in that frame. Omitted when the frame had no (or an empty) channel, and when the channel is longer than 128 bytes, since such a name cannot be a real channel. `op` is still present in both cases. |
+| `ref`     | string | Optional. The `ref` of the publish that the error answers, if it had one (§5.7). |
 
 `op` and `channel` let a client match an error to the request that caused
-it. The connection is **not** closed; the client may retry or take
-corrective action.
+it. Only a `ref` tells two publishes to the same channel apart. The
+connection is **not** closed; the client may retry or take corrective
+action.
 
 ### 5.10 Token format
 
@@ -392,7 +428,7 @@ not recognize as a failure of the operation it answers (§14).
 
 | Code                | `op`                      | Trigger                                                  |
 | ------------------- | ------------------------- | -------------------------------------------------------- |
-| `BAD_JSON`          | none                      | Frame body is not valid UTF-8 (checked first, so invalid bytes are never relayed to other clients), or could not be unmarshaled into the incoming envelope (for example invalid JSON, a JSON array, or a known field with the wrong JSON type). |
+| `BAD_JSON`          | none                      | Frame body is not valid UTF-8 (checked first, so invalid bytes are never relayed to other clients), or could not be unmarshaled into the incoming envelope (for example invalid JSON, a JSON array, or a known field other than `ref` with the wrong JSON type). |
 | `BAD_FRAME`         | none                      | Inbound WebSocket data frame was binary. The transport is text only (§2); the payload is not parsed or handled. |
 | `BAD_CHANNEL`       | subscribe, unsubscribe, publish | Channel name empty, over 128 bytes, or contains a C0 control character or DEL. |
 | `BAD_TYPE`          | none                      | `type` is missing or not one of `subscribe`, `unsubscribe`, `publish`. |
@@ -458,6 +494,7 @@ way. The server never sends 1003 (`UnsupportedData`).
 | -------------------------------- | -------------- | ------------------------------------------------ |
 | Max inbound message size, and size of a `/v1/publish` body | 64 KiB | `--max-frame-bytes`            |
 | Max channel name length          | 128 bytes      | fixed (`maxChannelNameLen` in `internal/conn/handler.go`) |
+| Max `ref` length of a publish (§5.7) | 64 bytes   | fixed (`maxRefLen` in `internal/conn/handler.go`) |
 | Max channel prefixes of an API key (§13.2) | 32   | fixed (`maxScopePrefixes` in `internal/server/rest.go`) |
 | Max channels per connection      | 64             | `--max-channels-per-conn`                        |
 | Max subscribers per channel      | 10 000         | `--max-subscribers-per-channel`                  |
@@ -466,7 +503,7 @@ way. The server never sends 1003 (`UnsupportedData`).
 | Publish rate per connection, sustained / burst | 50 / sec, 100 | `--conn-publish-rate`, `--conn-publish-burst` |
 | Subscribe + unsubscribe rate per connection, sustained / burst | 20 / sec, 64 | the rate is fixed; the burst is the max channels per connection if that is more than 64 |
 | Active conns per source IP       | 200; IPv6 counted per /64 | `WIREFAN_IP_CAP` env |
-| Per-conn send buffer             | 256 messages; once it holds 64, at most 1 MiB | the number is 56 more than the burst per API key, or than the two bursts per connection together, if that is more than 256; the rest is fixed |
+| Per-conn send buffer             | 320 messages; once it holds 64, at most 1 MiB | the number grows with the bursts above, as described below; the rest is fixed |
 | Token TTL                        | 5 min          | fixed (`internal/server/rest.go`)                |
 
 An operator can change the limits that name a flag or a variable, so a
@@ -501,17 +538,18 @@ this API key`, and a client should treat it like any other
 full address, IPv6 clients by their /64 prefix. The limit does not apply
 to `POST /v1/publish`, for which the caller needs the key's secret.
 
-The send buffer grows with `--key-burst`, and with
-`--conn-publish-burst` and `--max-channels-per-conn` when those two
-together are more. It has room for an answer to everything one connection
-may send at once, and it holds more messages than the largest burst one
-API key's limits admit (by default 200), so such a burst cannot by itself
-fill the buffer of a subscriber that is reading. Two cases fall outside
-that: bursts from several keys that reach one subscriber at the same
-moment, and a burst of more than 64 messages that also totals more than
-1 MiB, which fits only as far as the subscriber drains it while it
-arrives. The
-server yields after each admitted publish, so every frame is handed to
+The send buffer holds `P + max(K, P + C) + 20` messages, but at least 320.
+`K` is the burst per API key, `P` the publish burst per connection and `C`
+the subscribe and unsubscribe burst per connection. That is room for an
+answer to everything one connection may send at once. It is also more than
+a burst within one API key's limits can bring a subscriber: by default 200
+events and, if the subscriber publishes with a `ref` itself (§5.7), 100
+`published` frames. So such a burst cannot by itself fill the buffer of a
+subscriber that is reading. Two cases fall outside that: bursts from
+several keys that reach one subscriber at the same moment, and a burst of
+more than 64 messages that also totals more than 1 MiB, which fits only as
+far as the subscriber drains it while it arrives. The server yields after
+each admitted publish, so every event is handed to
 each subscriber's socket before the next one is queued. That keeps a
 single connection's burst clean only for subscribers whose connection
 takes the data as fast as it is published, such as a reverse proxy on
@@ -520,9 +558,11 @@ the server is short of CPU, is still closed with 1008 once more than 64
 messages totalling more than 1 MiB are waiting for it, even though it is
 reading. At the default message size, a burst of at most 64 messages, or
 of less than 1 MiB in total, cannot be refused however slowly the
-subscriber drains. Several connections publishing large bursts at the
-same moment on several CPUs, or on several keys, still depend on draining
-and can close subscribers that are reading. Requests to `/v1/publish`
+subscriber drains. For the publisher itself, a publish with a `ref` is two
+messages: its `event` and its `published` frame. Several connections
+publishing large bursts at the same moment on several CPUs, or on several
+keys, still depend on draining and can close subscribers that are reading.
+Requests to `/v1/publish`
 count as one connection here if each is sent after the answer to the one
 before it, and as several connections if they are in flight together.
 The first 64 queued messages are accepted whatever their size, as long as
@@ -563,7 +603,7 @@ cross-publisher ordering.
 
 ## 11. Backpressure policies
 
-When a subscriber's per-conn send buffer is full (256 messages, or more
+When a subscriber's per-conn send buffer is full (320 messages, or more
 than 1 MiB once it holds 64; see section 9), a policy decides what happens
 to the event. The operator picks one with `--slow-consumer-policy`. It
 applies to every connection and channel of the server:
@@ -590,8 +630,8 @@ Under either drop policy:
   waits behind everything already sent. So these policies help a client
   that is slow, not one that has stopped reading.
 
-Acks (`subscribed`, `unsubscribed`) and `error` frames share the same
-buffer. If it is full when one of them is queued, that frame
+Acks (`subscribed`, `unsubscribed`, `published`) and `error` frames share
+the same buffer. If it is full when one of them is queued, that frame
 is dropped silently; this does not disconnect the client. Under
 `drop-oldest` one that is already queued can be dropped too, to make room
 for an event, and is then counted like an event. Either way the client gets

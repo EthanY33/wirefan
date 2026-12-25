@@ -32,6 +32,9 @@ func FuzzHandle(f *testing.F) {
 	publish := func(data string) string {
 		return `{"type":"publish","channel":"fuzz","data":` + data + `}`
 	}
+	publishRef := func(ref string) string {
+		return `{"type":"publish","channel":"fuzz","data":1,"ref":` + ref + `}`
+	}
 	for _, seed := range []string{
 		// The client frames shown in docs/PROTOCOL.md.
 		`{
@@ -43,7 +46,8 @@ func FuzzHandle(f *testing.F) {
 		`{
   "type": "publish",
   "channel": "private-room42",
-  "data": { "msg": "hello", "from": "alice" }
+  "data": { "msg": "hello", "from": "alice" },
+  "ref": "p-17"
 }`,
 
 		// Channels that need a token: none, junk, and one that is well formed
@@ -65,7 +69,7 @@ func FuzzHandle(f *testing.F) {
 		`{"type":"publish","channel":"fuz","data":1}`,
 
 		// Names at the length limit, past it, and long enough that echoing one
-		// would pass 1 KiB. The last is the longest error handle can send: 128
+		// would pass 1 KiB. The last is the longest that an error echoes: 128
 		// characters that each take six bytes in JSON.
 		subscribe(strings.Repeat("a", 128)),
 		subscribe(strings.Repeat("a", 129)),
@@ -84,6 +88,28 @@ func FuzzHandle(f *testing.F) {
 		publish(`"\ud800"`),
 		`{"type":"publish","channel":"fuzz","data":1,"data":2}`,
 		publish("\"\xff\xfe\""),
+
+		// Publishes with a ref that counts, the last at the length limit.
+		publishRef(`"p-17"`),
+		publishRef(`"\u0070\ud834\udd1e"`),
+		publishRef(`"p","ref":"q"`),
+		publishRef(`"` + strings.Repeat(`\"`, 64) + `"`),
+
+		// Refs that do not count.
+		publishRef(`"` + strings.Repeat("a", 65) + `"`),
+		publishRef(`""`),
+		publishRef(`"p\u0001"`),
+		publishRef(`17`),
+		publishRef(`null`),
+		publishRef(`{"id":"p-17"}`),
+		`{"type":"subscribe","channel":"fuzz","ref":"p-17"}`,
+		`{"type":"unsubscribe","channel":"fuzz","ref":"p-17"}`,
+
+		// A refused publish with a ref. The last is the longest error handle can
+		// send: the longest channel and the longest ref.
+		`{"type":"publish","channel":"fuz","ref":"p-17"}`,
+		`{"type":"publish","channel":1,"ref":"p-17"}`,
+		`{"type":"publish","channel":"` + strings.Repeat(`\u0001`, 128) + `","ref":"` + strings.Repeat(`\"`, 64) + `"}`,
 
 		// Not a message at all, or not one with a known type.
 		`{"type":"publish","channel":"fuzz","data":[1,`,
@@ -137,14 +163,22 @@ func FuzzHandle(f *testing.F) {
 			}
 
 			c.handle(context.Background(), raw)
-			// The conn gets its own events, so every message is answered. Without
-			// this a handle that queued nothing would pass every check.
-			frame := nextFrame(c)
-			if frame == nil {
-				t.Fatalf("no frame came back\nmessage: %q", raw)
+			var got []outbound
+			for frame := nextFrame(c); frame != nil; frame = nextFrame(c) {
+				got = append(got, checkOutbound(t, raw, frame, scopes == listenOnly))
 			}
-			for ; frame != nil; frame = nextFrame(c) {
-				checkOutbound(t, raw, frame, scopes == listenOnly)
+			// The conn gets its own events, so every message brings one frame. Without
+			// this a handle that queued nothing would pass every check. Only an
+			// accepted publish with a ref brings two: its event, and the ack with the
+			// id of that event.
+			accepted := len(got) > 0 && got[0].Type == "event"
+			switch {
+			case accepted && refOf(raw) != "":
+				if len(got) != 2 || got[1].Type != "published" || got[1].ID == "" || got[1].ID != got[0].ID {
+					t.Fatalf("want an event and the ack for it, got %+v\nmessage: %q", got, raw)
+				}
+			case len(got) != 1:
+				t.Fatalf("want one frame, got %+v\nmessage: %q", got, raw)
 			}
 		}
 	})
@@ -161,11 +195,38 @@ func nextFrame(c *Conn) []byte {
 	}
 }
 
+// outbound is a frame that handle queued.
+type outbound struct {
+	Type, Channel, Op, Ref, ID string
+	Data                       json.RawMessage
+}
+
+// refOf returns the ref that an answer to raw has to carry, or "" when it must
+// not have one: raw is no publish, or its ref is not a string of 1 to 64 bytes
+// without control characters.
+func refOf(raw []byte) string {
+	var sent struct {
+		Type string
+		Ref  any
+	}
+	if json.Unmarshal(raw, &sent) != nil || sent.Type != "publish" {
+		return ""
+	}
+	ref, _ := sent.Ref.(string)
+	if len(ref) > 64 || strings.ContainsFunc(ref, isControl) {
+		return ""
+	}
+	return ref
+}
+
+func isControl(r rune) bool { return r < 0x20 || r == 0x7f }
+
 // checkOutbound fails t unless frame, which handle queued for the message raw,
-// is one docs/PROTOCOL.md allows. listenOnly says that the conn's key may only
-// listen, to channels whose name starts with "fuzz". The rules are written out
-// here rather than taken from handler.go, so that a mistake there shows.
-func checkOutbound(t *testing.T, raw, frame []byte, listenOnly bool) {
+// is one docs/PROTOCOL.md allows, and returns it. listenOnly says that the conn's
+// key may only listen, to channels whose name starts with "fuzz". The rules are
+// written out here rather than taken from handler.go, so that a mistake there
+// shows.
+func checkOutbound(t *testing.T, raw, frame []byte, listenOnly bool) outbound {
 	fail := func(why string) {
 		t.Helper()
 		t.Fatalf("%s\nmessage: %q\nframe: %q", why, raw, frame)
@@ -174,11 +235,7 @@ func checkOutbound(t *testing.T, raw, frame []byte, listenOnly bool) {
 	if !utf8.Valid(frame) {
 		fail("the frame is not valid UTF-8, which makes a browser drop the connection")
 	}
-	var got struct {
-		Type    string          `json:"type"`
-		Channel string          `json:"channel"`
-		Data    json.RawMessage `json:"data"`
-	}
+	var got outbound
 	if err := json.Unmarshal(frame, &got); err != nil {
 		fail("the frame is not a JSON object: " + err.Error())
 	}
@@ -187,15 +244,34 @@ func checkOutbound(t *testing.T, raw, frame []byte, listenOnly bool) {
 	if got.Type != "event" && len(frame) > 1024 {
 		fail("a frame that is not an event is over 1 KiB")
 	}
+	// Of the errors, those that answer a publish name it as their op. One for a
+	// message that made no sense carries nothing of it.
+	want := ""
+	if got.Type == "published" || got.Type == "error" && got.Op == "publish" {
+		want = refOf(raw)
+	}
+	if got.Ref != want {
+		fail("the ref is not the one of the publish")
+	}
 
 	switch got.Type {
 	case "error", "unsubscribed":
+	case "published":
+		if listenOnly {
+			fail("ack for a publish from a key that may not publish")
+		}
+		if got.Ref == "" {
+			fail("ack for a publish that did not ask for one")
+		}
+		if got.Channel != "fuzz" {
+			fail("ack for a publish on a channel the conn is not subscribed to")
+		}
 	case "subscribed":
 		name := got.Channel
 		switch {
 		case name == "" || len(name) > 128:
 			fail("subscribed to a name that is not 1 to 128 bytes")
-		case strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }):
+		case strings.ContainsFunc(name, isControl):
 			fail("subscribed to a name with a control character")
 		case strings.HasPrefix(name, "_") && name != "_wirefan-stats":
 			fail("subscribed to a reserved name")
@@ -227,4 +303,5 @@ func checkOutbound(t *testing.T, raw, frame []byte, listenOnly bool) {
 	default:
 		fail("unknown frame type")
 	}
+	return got
 }

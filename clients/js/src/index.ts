@@ -38,6 +38,16 @@ export interface EventFrame {
   id: string;
 }
 
+/** Server -> client: a publish that had a `ref` was accepted (§5.7). */
+export interface PublishedFrame {
+  type: "published";
+  channel: string;
+  /** The `ref` of that publish. */
+  ref: string;
+  /** The id of its event, the same one that every subscriber sees. */
+  id: string;
+}
+
 /** Server -> client: a request was rejected; the connection stays open (§5.9). */
 export interface ErrorFrame {
   type: "error";
@@ -54,6 +64,8 @@ export interface ErrorFrame {
    * longer than 128 bytes (which this client refuses before sending).
    */
   channel?: string;
+  /** The `ref` of the publish this error answers, if it had one. */
+  ref?: string;
 }
 
 export type ServerFrame =
@@ -61,6 +73,7 @@ export type ServerFrame =
   | SubscribedFrame
   | UnsubscribedFrame
   | EventFrame
+  | PublishedFrame
   | ErrorFrame;
 
 /** Error codes the server emits (§7). Unknown codes must be tolerated. */
@@ -116,7 +129,10 @@ export class ConnectionClosedError extends Error {
   }
 }
 
-/** A subscribe/unsubscribe acknowledgement did not arrive in time. */
+/**
+ * The server's answer to a subscribe, an unsubscribe or a publishWithAck() did
+ * not arrive in time. The server may have done what was asked all the same.
+ */
 export class AckTimeoutError extends Error {
   constructor(op: string, channel: string, ms: number) {
     super(`${op} "${channel}" not acknowledged within ${ms}ms`);
@@ -254,7 +270,10 @@ export interface WirefanClientOptions {
    * event target, as it is in a browser and not in Node. `false` turns it off.
    */
   eventTarget?: EventTargetLike | false;
-  /** How long to wait for a subscribe/unsubscribe ack. Default 10 000 ms. */
+  /**
+   * How long to wait for the server's answer to a subscribe, an unsubscribe or
+   * a publishWithAck(). Default 10 000 ms.
+   */
   ackTimeoutMs?: number;
   /**
    * How long one `authorize()` call may take. Past it the subscribe attempt
@@ -368,6 +387,13 @@ interface PendingOp {
   kind: "subscribe" | "unsubscribe";
   channel: string;
   resolve: () => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** A publishWithAck() call that waits for its answer. */
+interface PendingPublish {
+  resolve: (id: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -555,6 +581,14 @@ export class WirefanClient {
   #listeners = new Map<keyof ClientEvents, Set<Handler<never>>>();
 
   #connectWaiters: { resolve: () => void; reject: (e: Error) => void }[] = [];
+
+  /**
+   * The publishWithAck() calls that wait for an answer, by the `ref` of their
+   * frame. They are not in #pending, because that goes by kind and channel,
+   * which do not tell apart several publishes to one channel.
+   */
+  #publishes = new Map<string, PendingPublish>();
+  #lastRef = 0;
 
   constructor(options: WirefanClientOptions) {
     if (!options.url) throw new ConfigurationError("url is required");
@@ -787,6 +821,9 @@ export class WirefanClient {
       case "event":
         this.#onEvent(frame);
         return;
+      case "published":
+        this.#takePublish(frame.ref)?.resolve(frame.id);
+        return;
       case "error":
         this.#onErrorFrame(frame);
         return;
@@ -845,6 +882,11 @@ export class WirefanClient {
     if (typeof frame.op === "string") detail.op = frame.op;
     if (typeof frame.channel === "string") detail.channel = frame.channel;
     const err = new WirefanError(frame.code, frame.message, detail);
+    const publish = this.#takePublish(frame.ref);
+    if (publish) {
+      publish.reject(err);
+      return;
+    }
     const idx = this.#pendingIndexFor(frame);
     if (idx === -1) {
       this.#emit("error", err);
@@ -873,7 +915,7 @@ export class WirefanClient {
   #pendingIndexFor(frame: ErrorFrame): number {
     if (frame.op !== undefined || frame.channel !== undefined) {
       // The server named the frame it answers: route exactly, never guess.
-      // Publish has no pending op, so its errors go to the error event.
+      // publish() has no pending op, so its errors go to the error event.
       if (frame.op !== "subscribe" && frame.op !== "unsubscribe") return -1;
       // A missing channel means the client sent none (only "" can do that).
       const channel = frame.channel ?? "";
@@ -932,8 +974,9 @@ export class WirefanClient {
   }
 
   #failPending(err: Error): void {
-    const pending = this.#pending;
+    const pending = [...this.#pending, ...this.#publishes.values()];
     this.#pending = [];
+    this.#publishes.clear();
     for (const op of pending) {
       clearTimeout(op.timer);
       op.reject(err);
@@ -1311,19 +1354,66 @@ export class WirefanClient {
 
   /**
    * Publish `data` to a channel. The caller must be subscribed (server rule:
-   * publish requires a prior subscribe, §5.7). Resolves once the frame is
-   * handed to the socket; delivery is at-most-once and publish has no ack.
+   * publish requires a prior subscribe, §5.7). Returns once the frame is
+   * handed to the socket; delivery is at-most-once, and only publishWithAck()
+   * waits for the server to accept the publish.
    * A server-side rejection (NOT_SUBSCRIBED, RATE_LIMITED, ...) surfaces on
    * the client's "error" event.
    */
   publish(channel: string, data: unknown): void {
+    this.#sendPublish({ type: "publish", channel, data });
+  }
+
+  /**
+   * Publish `data` to a channel and wait for the server's answer. Resolves with
+   * the id of the event, which subscribers see as `ev.id`, once the server has
+   * accepted the publish. That says nothing about who received it.
+   *
+   * Rejects with a WirefanError when it was not published; that one does not
+   * surface on the "error" event as well. After an AckTimeoutError, or a
+   * ConnectionClosedError that came while the call waited, the outcome is
+   * unknown, and publishing the same again can deliver it twice. A server up to
+   * 1.0.2 never answers: there the publish goes out and the call times out.
+   */
+  publishWithAck(channel: string, data: unknown): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const ref = `p${++this.#lastRef}`;
+      const timer = setTimeout(() => {
+        this.#publishes.delete(ref);
+        reject(new AckTimeoutError("publish", channel, this.#ackTimeoutMs));
+      }, this.#ackTimeoutMs);
+      this.#publishes.set(ref, { resolve, reject, timer });
+      try {
+        this.#sendPublish({ type: "publish", channel, data, ref });
+      } catch (e) {
+        this.#takePublish(ref);
+        reject(e);
+      }
+    });
+  }
+
+  #sendPublish(frame: { type: "publish"; channel: string; data: unknown; ref?: string }): void {
     if (this.#state !== "connected" || !this.#ws || this.#ws.readyState !== WS_OPEN) {
       throw new ConnectionClosedError(
         `cannot publish while ${this.#state}`,
       );
     }
-    checkChannelLength("publish", channel);
-    this.#ws.send(JSON.stringify({ type: "publish", channel, data }));
+    checkChannelLength("publish", frame.channel);
+    this.#ws.send(JSON.stringify(frame));
+  }
+
+  /**
+   * End the wait of the publishWithAck() call with this ref and return the
+   * call. There is none when the answer has no ref or comes too late.
+   */
+  #takePublish(ref: string | undefined): PendingPublish | undefined {
+    if (ref === undefined) return undefined;
+    const call = this.#publishes.get(ref);
+    if (call) {
+      this.#publishes.delete(ref);
+      clearTimeout(call.timer);
+    }
+    return call;
   }
 
   /** Concurrent subscribes to the same channel share one wire attempt. */
