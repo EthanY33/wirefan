@@ -1,0 +1,10 @@
+# Throwaway: shows that the check job fails when only the Windows leg fails.
+name: trial
+on:
+  push:
+    branches: [trial/ci-red]
+permissions:
+  contents: read
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
