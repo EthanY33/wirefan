@@ -338,6 +338,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/ratelimit/limiter_test.go`: bucket math + GC eviction.
 - `internal/auth/{keys,token}_test.go`: secret hashing, HMAC tokens,
   field-shift forgery, non-canonical jti.
+- `internal/auth/token_fuzz_test.go`: tokens with one byte changed, one
+  token used 64 times at once, `FuzzVerifyToken`.
 - `cmd/wirefan/main_test.go`: flag parsing, `--version`, boot and clean
   exit, SQLite keys surviving a restart.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process

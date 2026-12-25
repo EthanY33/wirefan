@@ -26,6 +26,8 @@ jobs:
         include:
           - package: ./internal/conn
             target: FuzzHandle
+          - package: ./internal/auth
+            target: FuzzVerifyToken
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

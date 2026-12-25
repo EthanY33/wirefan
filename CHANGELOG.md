@@ -68,6 +68,10 @@ exactly what that covers.
   it holds 64 it accepts another only while the queued bytes stay within
   1 MiB. The first 64 messages are accepted at any size, so the most one
   connection can queue is still 64 messages of 64 KiB, about 4 MiB.
+- A subscribe token is now refused with `AUTH_FAILED` when the last character
+  of its signature is not the one the server issued. Three other characters
+  used to pass there as well. That was harmless, because a token works only
+  once however it is spelled, and every token the server issues still works.
 - JavaScript client: `authorize()` now has a deadline, `authorizeTimeoutMs`
   (default: the value of `ackTimeoutMs`). If it does not settle in time the
   attempt fails with the new `AuthorizeTimeoutError`, which a resubscribe
