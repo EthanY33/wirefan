@@ -151,6 +151,15 @@ describe.skipIf(!enabled)("demo page in Chrome", { timeout: 180_000 }, () => {
     await shows(page, "#overlayTitle", "This demo link's key is no longer valid");
   });
 
+  it("gives the server's reason once when the key may not use the channel", async () => {
+    const { id } = await server.createKey("other channels", { channel_prefixes: ["other-"] });
+    const page = await visit(id);
+    await shows(page, "#overlayTitle", "Could not join #demo");
+    expect(await page.locator("#overlayBody").textContent()).toBe(
+      "FORBIDDEN_SCOPE: this API key may not use this channel",
+    );
+  });
+
   it("names a restart when the server says that it is shutting down", async () => {
     // The key makes its dials fail, as they do on a server that shuts down. A
     // page cannot see why, so it goes by the answer alone.
