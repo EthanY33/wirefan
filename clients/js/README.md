@@ -193,3 +193,5 @@ This type-checks `src` and `test` first, then runs the tests. Unit tests run aga
 go build -o wirefan.exe ./cmd/wirefan   # repo root
 cd clients/js && npm test
 ```
+
+A `WIREFAN_BIN` that names a missing file is an error. npm runs the tests in `clients/js`, so give it a full path.

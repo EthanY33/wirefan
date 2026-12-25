@@ -50,7 +50,7 @@ check "golangci-lint" lint
 
 [ clients/js/node_modules/.package-lock.json -nt clients/js/package-lock.json ] || js ci
 check "js client build" js run --silent build
-# Without the server binary the end-to-end tests skip themselves.
+# Without it the end-to-end tests skip themselves.
 WIREFAN_BIN=$PWD/bin/wirefan$(go env GOEXE)
 export WIREFAN_BIN
 check "js client tests" js test --silent

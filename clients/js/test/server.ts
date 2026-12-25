@@ -16,7 +16,11 @@ const ADMIN_TOKEN = "itest-admin-token";
 
 function findBinary(): string | null {
   const fromEnv = process.env.WIREFAN_BIN;
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  if (fromEnv) {
+    // npm runs the tests in clients/js, so a path from the repo root is wrong here.
+    if (!existsSync(fromEnv)) throw new Error(`WIREFAN_BIN: ${resolve(fromEnv)} does not exist`);
+    return fromEnv;
+  }
   for (const name of ["wirefan.exe", "wirefan"]) {
     const p = join(repoRoot, name);
     if (existsSync(p)) return p;
