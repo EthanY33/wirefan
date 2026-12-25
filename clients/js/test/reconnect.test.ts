@@ -1,4 +1,13 @@
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   AckTimeoutError,
   AuthorizeTimeoutError,
@@ -509,6 +518,25 @@ describe("reconnect", () => {
     await c.connect().catch(() => {});
     expect(delays).toEqual([150]);
   });
+
+  it.each(["initialDelayMs", "maxDelayMs", "multiplier", "jitter", "maxAttempts"])(
+    "uses the default when %s is there but undefined or null",
+    async (name) => {
+      vi.useFakeTimers();
+      onTestFinished(() => void vi.useRealTimers());
+      for (const missing of [undefined, null]) {
+        const h = new FakeWSHarness();
+        h.onDial = (ws) => ws.serverClose(1006, "refused");
+        const c = makeClient(h, { reconnect: { [name]: missing } });
+        const delays: number[] = [];
+        c.on("reconnecting", (r) => delays.push(r.delayMs));
+        c.connect().catch(() => {});
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(delays).toEqual([300, 600, 1_200]);
+        c.close();
+      }
+    },
+  );
 
   it("never reconnects after an explicit close", async () => {
     const h = new FakeWSHarness();

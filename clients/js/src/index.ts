@@ -615,10 +615,19 @@ export class WirefanClient {
     this.#fetch =
       options.fetch ??
       (options.webSocket ? false : (url, init) => globalThis.fetch(url, init));
+    // One by one, because with a spread a value that is there but undefined
+    // would replace the default.
+    const r = options.reconnect ?? {};
     this.#reconnect =
-      options.reconnect === false
+      r === false
         ? false
-        : { ...DEFAULT_RECONNECT, ...(options.reconnect ?? {}) };
+        : {
+            initialDelayMs: r.initialDelayMs ?? DEFAULT_RECONNECT.initialDelayMs,
+            maxDelayMs: r.maxDelayMs ?? DEFAULT_RECONNECT.maxDelayMs,
+            multiplier: r.multiplier ?? DEFAULT_RECONNECT.multiplier,
+            jitter: r.jitter ?? DEFAULT_RECONNECT.jitter,
+            maxAttempts: r.maxAttempts ?? DEFAULT_RECONNECT.maxAttempts,
+          };
     this.#eventTarget = options.eventTarget ?? globalEventTarget();
     this.#ackTimeoutMs = options.ackTimeoutMs ?? 10_000;
     this.#authorizeTimeoutMs = options.authorizeTimeoutMs ?? this.#ackTimeoutMs;
