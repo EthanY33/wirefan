@@ -1089,6 +1089,68 @@ func TestAdmittedLargeFrameBurstKeepsReadersConnected(t *testing.T) {
 	}
 }
 
+// TestRefusalsLeaveRoomForEvents: an event that finds the send queue full closes
+// the conn, so the answers to refused requests must not fill it. They did when a
+// client sent more at once than the server lets through: the next publish that was
+// let through closed it with 1008, although it was reading. There is no writePump
+// here, so what handle queues stays there, as in a burst that is handled in one
+// run. By default the answers may take 264 slots, as many as the frames that a
+// conn's own requests can bring it at once, and the other 56 are left for events.
+func TestRefusalsLeaveRoomForEvents(t *testing.T) {
+	const refused, answers, events = 300, 264, 56
+	const publish = `{"type":"publish","channel":"public-x","data":1}`
+	for _, tc := range []struct {
+		code, frame string
+		conn, key   int                // publishes that each limit lets through
+		counted     map[string]float64 // what the refusals add to wirefan_rate_limited_total
+	}{
+		{"RATE_LIMITED_CONN", publish, 0, refused, map[string]float64{"op=publish,scope=conn": refused}},
+		{"RATE_LIMITED", publish, refused, 0, map[string]float64{"op=publish,scope=key": refused}},
+		{"NOT_SUBSCRIBED", `{"type":"publish","channel":"public-other","data":1}`, refused, refused, nil},
+		{"BAD_CHANNEL", `{"type":"publish","channel":"","data":1}`, refused, refused, nil},
+		{"BAD_JSON", `{`, refused, refused, nil},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			ch := registry.NewSyncMap().GetOrCreate("public-x")
+			c := &Conn{
+				send:      newSendQueue(),
+				fanout:    fanout.NewPerConn(),
+				rateLimit: budget(t, tc.key),
+				connRate:  rate.NewLimiter(0, tc.conn),
+				policy:    PolicyDisconnect{},
+				closeReq:  make(chan struct{}, 1),
+				subs:      map[string]*registry.Channel{"public-x": ch},
+				limits:    Limits{}.WithDefaults(),
+			}
+			if err := hub.Subscribe(ch, c, 1); err != nil {
+				t.Fatal(err)
+			}
+			send := func(frame string, times int) {
+				for i := 0; i < times; i++ {
+					c.handle(context.Background(), []byte(frame))
+				}
+			}
+
+			counted := raised(t, metrics.RateLimited, func() { send(tc.frame, refused) })
+			if !maps.Equal(counted, tc.counted) {
+				t.Errorf("%d refusals were counted as %v, want %v", refused, counted, tc.counted)
+			}
+			if n := len(c.send.ch); n != answers {
+				t.Errorf("%d answers are waiting, want %d", n, answers)
+			}
+			// Now the limits let publishes through again.
+			c.connRate, c.rateLimit = rate.NewLimiter(0, events), budget(t, events)
+			send(publish, events)
+			if len(c.closeReq) != 0 {
+				t.Errorf("the conn was closed as a slow consumer during the next %d events", events)
+			}
+			if first := nextFrame(c); !bytes.Contains(first, []byte(`"code":"`+tc.code+`"`)) {
+				t.Errorf("the first answer is %s, want %s", first, tc.code)
+			}
+		})
+	}
+}
+
 // wakeFanout stands in for the subscribers' writePumps: each Broadcast makes
 // one parked goroutine runnable, as a Send to an idle conn does.
 type wakeFanout struct{ wake chan struct{} }

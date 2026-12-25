@@ -1052,10 +1052,12 @@ What raising one costs:
   together.** The send buffer of each connection grows with the larger of the
   two, and once more with `--conn-publish-burst`, because a publish can bring
   its sender two messages. So a burst does not disconnect clients that are
-  reading, and every request gets its answer. Every request above the default
-  costs 24 bytes per open connection, used or not, and up to 48 for
-  `--conn-publish-burst`. At 4096 that is about 100 KB for each connection, or
-  200 KB for `--conn-publish-burst`. The
+  reading. Only the last two flags make room for more answers to refused
+  requests (264 can wait by default), so raising `--key-burst` alone does not
+  get more of them answered. Every request above the default costs 24 bytes per
+  open connection, used or not, and up to 48 for `--conn-publish-burst`. At
+  4096 that is about 100 KB for each connection, or 200 KB for
+  `--conn-publish-burst`. The
   buffer still takes no more than 1 MiB once 64 messages are waiting.
 - **`--max-channels-per-conn`.** Each channel that a connection joins and
   nobody else is in also takes about 1 KB of memory. At 4096 that is about

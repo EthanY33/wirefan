@@ -434,6 +434,13 @@ func (c *Conn) sendOpError(msg incoming, code, message string) {
 }
 
 func (c *Conn) sendErrorFrame(f errorFrame) {
+	// An event that finds the queue full closes the conn, and a client may send any
+	// number of requests that are refused. So their answers stop once as many frames
+	// wait as this conn's own requests can bring it at once: two for a publish, one
+	// for a subscribe or unsubscribe. That leaves slots for events.
+	if len(c.send.ch) >= 2*c.limits.ConnPublishBurst+c.limits.controlBurst() {
+		return
+	}
 	b := marshalFrame(f)
 	c.send.offer(b) // dropped when the queue is full
 }

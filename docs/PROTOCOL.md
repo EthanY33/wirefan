@@ -632,11 +632,14 @@ Under either drop policy:
   that is slow, not one that has stopped reading.
 
 Acks (`subscribed`, `unsubscribed`, `published`) and `error` frames share
-the same buffer. If it is full when one of them is queued, that frame
-is dropped silently; this does not disconnect the client. Under
-`drop-oldest` one that is already queued can be dropped too, to make room
-for an event, and is then counted like an event. Either way the client gets
-no answer to its request and has to time out by itself.
+the same buffer. An ack is dropped if the buffer is full. An `error` frame
+is dropped earlier, once as many messages are waiting as the connection's own
+requests can bring it at once (`2P + C` in section 9, 264 by default), so that
+the answers to refused requests leave room for events. Both are dropped
+silently; this does not disconnect the client. Under `drop-oldest` one that is
+already queued can be dropped too, to make room for an event, and is then
+counted like an event. Either way the client gets no answer to its request and
+has to time out by itself.
 
 ## 12. Heartbeat
 
