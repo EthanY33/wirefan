@@ -30,16 +30,18 @@ loadtest:
 	go build -o bin/loadtest ./cmd/loadtest
 
 # Server image used by the benchmark matrix (scripts/bench.sh boots it with
-# --cpus/--memory limits). Direct: docker build -f deploy/Dockerfile -t wirefan:bench .
+# --cpus/--memory limits). VERSION is how the raw files name the commit under
+# test. Direct:
+#   docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 bench-image:
-	docker build -f deploy/Dockerfile -t wirefan:bench .
+	docker build -f deploy/Dockerfile --build-arg VERSION=$(VERSION) -t wirefan:bench .
 
 # Full dockerized matrix. Requires Docker and the wirefan:bench image.
 # Direct path without make (e.g. Git Bash on Windows):
 #   go build -o bin/loadtest.exe ./cmd/loadtest
-#   docker build -f deploy/Dockerfile -t wirefan:bench .
+#   docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 #   bash scripts/bench.sh
-# Tunables (env): CONNS, CHANNELS, RATE, DURATION, RAMPUP, REPS, CELLS.
+# Tunables (env): CONNS, CHANNELS, RATE, PUBLISHERS, DURATION, RAMPUP, REPS, CELLS.
 # See docs/BENCHMARKS.md for the published methodology.
 bench: loadtest bench-image
 	bash scripts/bench.sh

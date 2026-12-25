@@ -17,14 +17,22 @@
 # FAIL-HARD POLICY: any server death, health-check timeout, mint failure,
 # loadtest nonzero exit (dial failures, server rejections, zero throughput)
 # aborts the whole run with a nonzero exit. A zero-throughput cell is an
-# error, never a published result.
+# error, never a published result, unless the run is idle.
+#
+# IDLE RUNS: with PUBLISHERS=0 the conns only subscribe and stay open, and the
+# run measures the memory they cost instead of throughput. The raw file gets a
+# MEMORY line before the load, a second one when every conn has been open for
+# 10 s, and an IDLE_PER_CONN line with the difference per conn. DURATION has to
+# outlast RAMPUP by well over 10 s. docs/BENCHMARKS.md, "Idle connections", has
+# the commands.
 #
 # Usage:
 #   go build -o bin/loadtest.exe ./cmd/loadtest        # host load generator
-#   docker build -f deploy/Dockerfile -t wirefan:bench .
+#   docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 #   bash scripts/bench.sh
 #
-# Tunables (env): CONNS, CHANNELS, RATE, DURATION, RAMPUP, REPS, CELLS,
+# Tunables (env): CONNS, CHANNELS, RATE, PUBLISHERS (fraction of conns that
+# publish), DURATION, RAMPUP, REPS, CELLS,
 # PROFILE_CELL (cell label to pprof, e.g. "sharded-sharded"; empty = none),
 # RUN_TAG (suffix inserted into results filenames, raw output and pprof
 # captures alike, e.g. "-dropcheck", so verification runs never overwrite
@@ -38,6 +46,7 @@ RAMPUP="${RAMPUP:-5s}"
 CONNS="${CONNS:-1000}"
 CHANNELS="${CHANNELS:-100}"
 RATE="${RATE:-10}"
+PUBLISHERS="${PUBLISHERS:-0.5}"
 REPS="${REPS:-3}"
 KEYS_PER_CONNS="${KEYS_PER_CONNS:-10}"
 IMAGE="${IMAGE:-wirefan:bench}"
@@ -62,7 +71,9 @@ PUBLIC="http://127.0.0.1:${PUB_PORT}"
 mkdir -p results docs/profiles
 
 [ -x "$LOADTEST" ] || { echo "FATAL: $LOADTEST missing (go build -o bin/loadtest.exe ./cmd/loadtest)" >&2; exit 1; }
-docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "FATAL: image $IMAGE missing (docker build -f deploy/Dockerfile -t $IMAGE .)" >&2; exit 1; }
+docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "FATAL: image $IMAGE missing (make bench-image, or the docker build line at the top of this script)" >&2; exit 1; }
+# Names the commit and the Go version the server was built from.
+SERVER=$(docker run --rm "$IMAGE" --version) || { echo "FATAL: image $IMAGE does not run" >&2; exit 1; }
 
 cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -72,6 +83,36 @@ fail() { echo "FATAL: $*" >&2; docker logs "$CONTAINER" >&2 2>&1 || true; exit 1
 # scrape_published <outfile-suffix-msg>: echo current counter value
 scrape_published() {
   curl -fsS "${ADMIN}/metrics" | awk '/^wirefan_messages_published_total/ {print $2}'
+}
+
+# memory_line: echo the server's conn count, memory and goroutines on one line.
+# Fails if /metrics lacks any of them.
+memory_line() {
+  curl -fsS "${ADMIN}/metrics" | awk '
+    { value[$1] = $2 }
+    END {
+      n = split("wirefan_connections process_resident_memory_bytes go_memstats_heap_inuse_bytes go_memstats_stack_inuse_bytes go_goroutines", name)
+      line = "MEMORY"
+      for (i = 1; i <= n; i++) {
+        if (!(name[i] in value)) exit 1
+        line = line sprintf(" %s=%.0f", name[i], value[name[i]])
+      }
+      print line
+    }'
+}
+
+# idle_memory_line: echo a memory_line for CONNS open conns, once all of them
+# have been open for 10 s. Fails if any has closed by then.
+idle_memory_line() {
+  local line=""
+  until [[ $line == *" wirefan_connections=${CONNS} "* ]]; do
+    sleep 1
+    line=$(memory_line) || return 1
+  done
+  sleep 10
+  line=$(memory_line) || return 1
+  echo "$line"
+  [[ $line == *" wirefan_connections=${CONNS} "* ]]
 }
 
 run_cell() {
@@ -99,9 +140,10 @@ run_cell() {
     echo "# date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "# cell: fanout=${fanout} registry=${registry} rep=${rep}"
     echo "# image: ${IMAGE}"
+    echo "# server: ${SERVER}"
     # The admin token is generated per cell; keep it out of the recorded command.
     echo "# docker invocation: ${docker_cmd[*]//$token/<redacted>}"
-    echo "# loadtest: ${LOADTEST} --addr=ws://127.0.0.1:${PUB_PORT} --conns=${CONNS} --channels=${CHANNELS} --rate=${RATE} --dur=${DURATION} --rampup=${RAMPUP} --keys=<pool of ${NKEYS} ids>"
+    echo "# loadtest: ${LOADTEST} --addr=ws://127.0.0.1:${PUB_PORT} --conns=${CONNS} --channels=${CHANNELS} --rate=${RATE} --publishers=${PUBLISHERS} --dur=${DURATION} --rampup=${RAMPUP} --keys=<pool of ${NKEYS} ids>"
     echo "# key pool: ${NKEYS} keys (1 per ${KEYS_PER_CONNS} conns); WIREFAN_IP_CAP=${IP_CAP}"
   } > "$out"
 
@@ -128,6 +170,15 @@ run_cell() {
   local before after
   before=$(scrape_published) || fail "metrics scrape (before) failed for ${label}"
 
+  # An idle run reads the server's memory now, and again while the load
+  # generator holds the conns open.
+  local idle_pid=""
+  if [ "$PUBLISHERS" = 0 ]; then
+    memory_line >> "$out" || fail "memory reading before the load failed for ${label}"
+    idle_memory_line >> "$out" &
+    idle_pid=$!
+  fi
+
   # Optional pprof capture concurrent with the load (headline cell only).
   local pprof_pid=""
   if [ -n "$PROFILE_CELL" ] && [ "$label" = "$PROFILE_CELL" ] && [ "$rep" = "1" ]; then
@@ -146,6 +197,7 @@ run_cell() {
     --conns="$CONNS" \
     --channels="$CHANNELS" \
     --rate="$RATE" \
+    --publishers="$PUBLISHERS" \
     --dur="$DURATION" \
     --rampup="$RAMPUP" \
     2>&1 | tee -a "$out"; then
@@ -153,6 +205,21 @@ run_cell() {
   fi
 
   [ -z "$pprof_pid" ] || wait "$pprof_pid" || fail "pprof capture failed for ${label}"
+
+  if [ -n "$idle_pid" ]; then
+    # The conns are closed by now. If the second reading is still waiting for
+    # them, it will never happen.
+    kill "$idle_pid" 2>/dev/null || true
+    wait "$idle_pid" || fail "no memory reading with all ${CONNS} conns open for 10 s in ${label} rep ${rep}; make DURATION outlast RAMPUP by more"
+    # There are two MEMORY lines, so diff ends up as the second minus the first.
+    awk -v conns="$CONNS" '
+      /^MEMORY / { for (i = 2; i <= NF; i++) { split($i, kv, "="); diff[kv[1]] = kv[2] - diff[kv[1]] } }
+      END {
+        printf "IDLE_PER_CONN rss_bytes=%.0f heap_inuse_bytes=%.0f stack_inuse_bytes=%.0f goroutines=%.2f\n",
+          diff["process_resident_memory_bytes"] / conns, diff["go_memstats_heap_inuse_bytes"] / conns,
+          diff["go_memstats_stack_inuse_bytes"] / conns, diff["go_goroutines"] / conns
+      }' "$out" | tee -a "$out"
+  fi
 
   # Server container must still be alive (it dying mid-run = invalid cell).
   [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" = "true" ] || fail "server died during ${label} rep ${rep}"
@@ -199,7 +266,7 @@ run_cell() {
   # warning: a warned-but-published cell is exactly the contamination
   # failure mode this harness exists to prevent.
   [ "$delta" = "$sent" ] || fail "crosscheck mismatch: server accepted ${delta}, client sent ${sent} for ${label} rep ${rep}"
-  [ "$delta" -gt 0 ] || fail "zero server-side throughput for ${label} rep ${rep}"
+  [ "$PUBLISHERS" = 0 ] || [ "$delta" -gt 0 ] || fail "zero server-side throughput for ${label} rep ${rep}"
 
   cleanup
 }

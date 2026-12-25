@@ -36,6 +36,13 @@ exactly what that covers.
   no other artifact from the same run can be added to a release or be
   covered by `SHA256SUMS`.
 
+### Added
+
+- `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
+  that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
+  "Idle connections"; no result is published yet. The raw files of every run
+  now name the server build they tested.
+
 ### Changed
 
 - Passing an extra argument to `wirefan` is now an error that names the
