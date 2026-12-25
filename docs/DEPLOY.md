@@ -633,13 +633,17 @@ anything went wrong:
 
 ```bash
 # on the server
-sudo /usr/local/bin/wirefan db backup \
+sudo -u wirefan /usr/local/bin/wirefan db backup \
     --db-path=/var/lib/wirefan/wirefan.db /var/lib/wirefan/backup.db
 ```
 
 It prints nothing when it works, and refuses to overwrite a file. Do not
 copy `wirefan.db` with `cp` instead while wirefan is running: recent
 changes can still be in `wirefan.db-wal`.
+
+Keep the `-u wirefan`, here and in the script below. That user owns the
+directory, so somebody who has broken into wirefan could trick a command that
+runs as root into writing a file somewhere else.
 
 Releases up to v1.0.2 do not have the command and answer with an error about
 `--allowed-origins`. With one of those, stop wirefan while you copy
@@ -657,10 +661,10 @@ umask 077
 mkdir -p ~/wirefan-backups
 cd ~/wirefan-backups
 ssh -i ~/.ssh/wirefan_vps ubuntu@<public-ip> '
-    sudo rm -f /var/lib/wirefan/backup.db &&
-    sudo /usr/local/bin/wirefan db backup \
+    sudo -u wirefan rm -f /var/lib/wirefan/backup.db &&
+    sudo -u wirefan /usr/local/bin/wirefan db backup \
         --db-path=/var/lib/wirefan/wirefan.db /var/lib/wirefan/backup.db &&
-    sudo cat /var/lib/wirefan/backup.db' > incomplete.db
+    sudo -u wirefan cat /var/lib/wirefan/backup.db' > incomplete.db
 mv incomplete.db "wirefan-$(date +%Y%m%d).db"
 ```
 
@@ -697,17 +701,19 @@ Then swap it in:
 ```bash
 # on the server
 sudo systemctl stop wirefan
-sudo cp ~/wirefan-20260801.db /var/lib/wirefan/wirefan.db
+sudo install -T -o wirefan -g wirefan -m 0600 \
+    ~/wirefan-20260801.db /var/lib/wirefan/wirefan.db
 sudo rm -f /var/lib/wirefan/wirefan.db-wal /var/lib/wirefan/wirefan.db-shm
-sudo chown wirefan:wirefan /var/lib/wirefan/wirefan.db
-sudo chmod 0600 /var/lib/wirefan/wirefan.db
 sudo systemctl start wirefan
 curl -fsS https://wirefan.example.com/v1/health
 ```
 
 The `rm -f` of the `-wal`/`-shm` sidecars matters: the database runs in
 WAL mode, and sidecars left over from the replaced database would be
-replayed on top of the restored file.
+replayed on top of the restored file. `install -T` matters too: it puts a new
+file in place of `wirefan.db`, while `cp` would follow a link that somebody
+who has broken into wirefan left there, and overwrite another file as root.
+`install` without `-T` would follow a link to a directory.
 
 A restore puts the keys back to the moment of the backup. Every API key
 minted since then is lost (its clients get `401` until you mint a
