@@ -44,6 +44,8 @@ func testNoGoroutineLeakAfterChurn(t *testing.T, fan fanout.Fanout) {
 	k, _ := s.CreateKey(context.Background(), "t", auth.HashSecret(secret))
 	rl := ratelimit.New(100, 200, time.Hour)
 	t.Cleanup(rl.Close)
+	perAddress := ratelimit.New(100, 200, time.Hour)
+	t.Cleanup(perAddress.Close)
 
 	h := NewUpgradeHandler(UpgradeDeps{
 		Store:          s,
@@ -52,6 +54,7 @@ func testNoGoroutineLeakAfterChurn(t *testing.T, fan fanout.Fanout) {
 		SigningSecret:  "test-signing-secret",
 		Fanout:         fan,
 		RateLimit:      rl,
+		KeyIPLimit:     perAddress,
 		Policy:         conn.PolicyDisconnect{},
 		Hub:            hub.New(),
 	})

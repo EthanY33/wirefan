@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -140,6 +142,127 @@ func TestRunBootsWithShardedSelections(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("run did not return within 2s of ctx cancel")
+	}
+}
+
+// TestParseKeyIPLimit: the per-address limit is off unless a rate is set, and
+// a value that cannot be used is a warning that names the variable, never a
+// server that does not start.
+func TestParseKeyIPLimit(t *testing.T) {
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs) // where slog writes by default
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	const rateVar, burstVar = "WIREFAN_KEY_IP_RATE", "WIREFAN_KEY_IP_BURST"
+	for _, tc := range []struct {
+		name, rawRate, rawBurst string
+		rate, burst             int
+		warning                 string // the start of the warning, or "" for none
+	}{
+		{"both unset", "", "", 0, 0, ""},
+		{"rate only", "20", "", 20, 40, ""},
+		{"both set", "20", "64", 20, 64, ""},
+		{"spaces around both", " 20 ", " 64 ", 20, 64, ""},
+		{"burst only", "", "64", 0, 0, burstVar + " does nothing"},
+		{"rate is a word", "lots", "64", 0, 0, "invalid " + rateVar},
+		{"rate is a fraction", "0.5", "64", 0, 0, "invalid " + rateVar},
+		{"rate is zero", "0", "64", 0, 0, "invalid " + rateVar},
+		{"rate is negative", "-20", "64", 0, 0, "invalid " + rateVar},
+		{"twice the rate does not fit", "1073741824", "", 0, 0, "invalid " + rateVar},
+		{"burst is a word", "20", "lots", 20, 40, "invalid " + burstVar},
+		{"burst is zero", "20", "0", 20, 40, "invalid " + burstVar},
+		{"burst is negative", "20", "-64", 20, 40, "invalid " + burstVar},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			rate, burst := parseKeyIPLimit(tc.rawRate, tc.rawBurst)
+			if rate != tc.rate || burst != tc.burst {
+				t.Errorf("got rate %d and burst %d, want %d and %d", rate, burst, tc.rate, tc.burst)
+			}
+			if got := logs.String(); (got != "") != (tc.warning != "") || !strings.Contains(got, tc.warning) {
+				t.Errorf("logged %q, want %q", got, tc.warning)
+			}
+		})
+	}
+}
+
+// TestKeyIPLimitReachesConns sets the per-address limit the way an operator
+// does and checks that it applies to a connected client.
+func TestKeyIPLimitReachesConns(t *testing.T) {
+	t.Setenv("WIREFAN_STATE_DIR", t.TempDir())
+	t.Setenv("WIREFAN_ADMIN_TOKEN", "test-admin-token")
+	t.Setenv("WIREFAN_KEY_IP_RATE", "1")
+	t.Setenv("WIREFAN_KEY_IP_BURST", "5")
+	pubAddr, admAddr := freeAddr(t), freeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, appConfig{
+			srv: server.Config{
+				Addr:           pubAddr,
+				AdminAddr:      admAddr,
+				AllowedOrigins: []string{"*"},
+			},
+			store:    "memory",
+			registry: "sync-map",
+			fanout:   "per-conn",
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	waitHealthy(t, pubAddr)
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+admAddr+"/v1/keys", strings.NewReader(`{"name":"t"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-admin-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("mint key: %v", err)
+	}
+	var key struct {
+		ID string `json:"id"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&key)
+	_ = resp.Body.Close()
+	if err != nil || key.ID == "" {
+		t.Fatalf("mint key: status %d, id %q, err %v", resp.StatusCode, key.ID, err)
+	}
+
+	c, _, err := websocket.Dial(ctx, "ws://"+pubAddr+"/v1/connect?key="+key.ID, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.CloseNow() }()
+	if _, _, err := c.Read(ctx); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+
+	// Inside the limits of the conn and of the key, so only the per-address
+	// limit can refuse any. It lets one more through each second, so the server
+	// would have to spend most of a minute on these before it refused none.
+	const sent = 60
+	for i := 0; i < sent; i++ {
+		if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"unsubscribe","channel":"public-x"}`)); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	refused := 0
+	for i := 0; i < sent; i++ {
+		_, reply, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("reply %d: %v", i, err)
+		}
+		if bytes.Contains(reply, []byte("too many requests from this address for this API key")) {
+			refused++
+		}
+	}
+	if admitted := sent - refused; refused == 0 || admitted < 5 {
+		t.Fatalf("%d of %d requests from one address at once were admitted, want at least the burst of 5 and not all", admitted, sent)
 	}
 }
 

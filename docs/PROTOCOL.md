@@ -384,7 +384,7 @@ not recognize as a failure of the operation it answers (§14).
 | `AUTH_FAILED`       | subscribe                 | `private-*`/`presence-*` subscribe with missing, malformed, expired, or invalid token. |
 | `AUTH_REPLAYED`     | subscribe                 | Token that is valid for this connection and channel but whose `jti` was already used (tokens are single-use, §4). |
 | `NOT_SUBSCRIBED`    | publish                   | `publish` to a channel this conn has not subscribed to.  |
-| `RATE_LIMITED`      | subscribe, unsubscribe, publish | Per-API-key budget exceeded. Publish, subscribe and unsubscribe all draw from it (see §9). |
+| `RATE_LIMITED`      | subscribe, unsubscribe, publish | Per-API-key budget exceeded, or the part of it that one client address may use, if the server limits that. Publish, subscribe and unsubscribe all draw from both (see §9). |
 | `RATE_LIMITED_CONN` | subscribe, unsubscribe, publish | Per-connection budget exceeded: the publish budget for `publish`, the control budget for `subscribe` and `unsubscribe` (see §9). |
 | `RESERVED_CHANNEL`  | subscribe, publish        | Client publish targeted a `_`-prefixed channel, or subscribe targeted one other than `_wirefan-stats`. |
 | `LIMIT_CHANNELS`    | subscribe                 | Conn already has 64 active subscriptions.                |
@@ -445,6 +445,7 @@ way. The server never sends 1003 (`UnsupportedData`).
 | Max channels per connection      | 64             | `defaultMaxChannelsPerConn` in `conn.go`         |
 | Max subscribers per channel      | 10 000         | `defaultMaxSubsPerChannel` in `conn.go`          |
 | Rate per API key (publish, subscribe and unsubscribe combined), sustained / burst | 100 / sec, 200 | `ratelimit.New(100, 200, …)` in `cmd/wirefan/main.go` |
+| Rate per client address on one API key (publish, subscribe and unsubscribe combined), sustained / burst | off (set with `WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` env); IPv6 counted per /64 | `parseKeyIPLimit` in `cmd/wirefan/main.go` |
 | Publish rate per connection, sustained / burst | 50 / sec, 100 | `defaultConnPublishRate` / `defaultConnPublishBurst` in `conn.go` |
 | Subscribe + unsubscribe rate per connection, sustained / burst | 20 / sec, 64 | `defaultConnControlRate` / `defaultConnControlBurst` in `conn.go` |
 | Active conns per source IP       | 200 (override: `WIREFAN_IP_CAP` env); IPv6 counted per /64 | `defaultIPCap` and `ipCapKey` in `internal/server/upgrade.go` |
@@ -458,6 +459,18 @@ every connection opened with the same key. A request refused by a
 per-connection bucket spends no per-key budget. A frame refused by an
 earlier check in §7 (for example `BAD_CHANNEL`, `RESERVED_CHANNEL` or
 `NOT_SUBSCRIBED`) is not charged at all.
+
+An operator can also limit how much of a key's budget one client address
+may use: `WIREFAN_KEY_IP_RATE` sets the requests per second and
+`WIREFAN_KEY_IP_BURST` the burst (twice the rate if unset). This is off
+unless the rate is set. When it is on, a request that passes the
+per-connection bucket is charged to the bucket of its client address on
+that key, and only after that to the per-API-key bucket, so a request
+refused there spends no per-key budget either. The answer is
+`RATE_LIMITED` with the message `too many requests from this address for
+this API key`, and a client should treat it like any other
+`RATE_LIMITED`. Addresses are counted as in §3.2: IPv4 clients by their
+full address, IPv6 clients by their /64 prefix.
 
 The send buffer holds more messages than the largest burst one API
 key's limits admit (200), so such a burst cannot by itself fill the

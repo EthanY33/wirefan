@@ -41,3 +41,20 @@ redir @bare /?key=<public demo key id> 302
 
 The demo also sets `WIREFAN_IP_CAP=60` in `/etc/wirefan/env`. Its page weighs
 about 20 KB compressed, so the rate cap still loads it in well under a second.
+
+Every visitor uses the same API key, so they all share its budget of 100
+messages a second, and one visitor with two sockets can use up all of it. Add
+these two settings to the same file, so that one client address can send 20 a
+second after a burst of 64:
+
+```
+WIREFAN_KEY_IP_RATE=20
+WIREFAN_KEY_IP_BURST=64
+```
+
+A tab of the demo page sends 4 a second at most, and the burst covers a client
+that rejoins 64 channels after a reconnect. Caddy proxies from loopback, so
+`WIREFAN_TRUSTED_PROXIES` has to list `127.0.0.1`, as `provision.sh` sets it.
+Without that, all visitors count as one address. The limit is on the number of
+messages, not their size: one or two 64 KiB messages a second still fill the
+egress cap.

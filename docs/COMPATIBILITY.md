@@ -50,7 +50,8 @@ release, with a published schedule for retiring `v1`.
 - Every flag: `--listen`, `--admin-addr`, `--allowed-origins`, `--dev`,
   `--store`, `--db-path`, `--registry`, `--fanout`, `--version`.
 - Every environment variable: `WIREFAN_ADMIN_TOKEN`, `WIREFAN_STATE_DIR`,
-  `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`.
+  `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
+  `WIREFAN_KEY_IP_BURST`.
 - Their default values.
 
 Minor releases may add flags and variables.

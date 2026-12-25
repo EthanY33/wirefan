@@ -91,7 +91,7 @@ two boxes, and `internal/auth` has none of its own):
 | Registry    | `internal/registry`    | Interface + `sync.Map` + 16-shard `RWMutex+map` impls; empty-channel sweep. |
 | Auth        | `internal/auth`        | API key gen/hash, HMAC-SHA256 channel tokens, jti replay cache.      |
 | Store       | `internal/store`       | Interface + `memory` + `sqlite` (WAL, BUSY=5s, versioned schema).    |
-| RateLimit   | `internal/ratelimit`   | `golang.org/x/time/rate` token bucket per `key_id` + GC loop.        |
+| RateLimit   | `internal/ratelimit`   | `golang.org/x/time/rate` token buckets + GC loop: one bucket per `key_id`, and one per `key_id` and client address when that limit is on (§10). |
 | Metrics     | `internal/metrics`     | Prometheus collectors and the `_wirefan-stats` snapshot.             |
 | Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/health`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
 
@@ -881,6 +881,7 @@ Every limit exists to bound a specific failure mode. Sources:
 | Max subscribers per channel     | 10 000        | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
 | Send chan size                  | 256 frames; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading; the first 64 frames are taken at any size, so the most one conn queues is 64 frames of 64 KiB (about 4 MiB). |
 | Rate per API key, sustained / burst | 100/s / 200 | Shared by every conn on the key; publish, subscribe and unsubscribe all draw from it. |
+| Rate per client address on one API key, sustained / burst | off (`WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`) | What one visitor may take of a key that many people share; charged after the per-connection bucket and before the per-key one. IPv6 counted per /64. |
 | Publish rate per connection, sustained / burst | 50/s / 100 | One socket's publishes, charged before the per-key bucket. |
 | Subscribe/unsubscribe rate per connection, sustained / burst | 20/s / 64 | One socket's control ops, charged before the per-key bucket. |
 | Active conns per source IP      | 200 (`WIREFAN_IP_CAP`) | Phantom-conn / runaway-tab bound; IPv6 counted per /64. |
@@ -919,6 +920,19 @@ publish. The control burst equals the per-conn channel cap so a
 client re-joining a full channel set after a reconnect never trips
 it.
 
+**One client address can be kept from using up a shared key.** The
+per-connection buckets stop one socket from draining a key, but not one
+visitor: two sockets publishing 50 a second each take the key's whole
+100, and everybody else on it gets `RATE_LIMITED`, even on a subscribe.
+That matters for a key that is public, like the demo's. With
+`WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` set, each request also
+passes a bucket for its client address on that key. It is charged between
+the other two, so a request it refuses spends no per-key budget. The
+address is the one the per-IP cap counts by, and `UpgradeHandler` passes
+it to `conn.Run` in `Deps.IPKey`. This bounds how many requests an
+address sends, not how large they are. It is off by default: that is how
+1.0 behaves, and people behind one shared address also share its bucket.
+
 Soft vs hard:
 
 - *Soft* (returns an error frame, conn stays open):
@@ -931,9 +945,10 @@ Soft vs hard:
   close frame; 1006), protocol error (1002, sent by the library),
   drain (1001).
 
-Store, registry, and fanout selection plus the per-IP cap are
-runtime-configurable (`--store`, `--registry`, `--fanout`,
-`WIREFAN_IP_CAP`). Everything else in the table is a compile-time
+Store, registry, and fanout selection plus the per-IP cap and the rate
+per client address are runtime-configurable (`--store`, `--registry`,
+`--fanout`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
+`WIREFAN_KEY_IP_BURST`). Everything else in the table is a compile-time
 value, most of them in `internal/conn/conn.go` (§14, Not in 1.0).
 PROTOCOL.md §9 is the client-facing list of these limits.
 
@@ -968,6 +983,10 @@ Three layers: Prometheus metrics, slog logs, and pprof.
     happen inside `websocket.Accept` and are not counted)
   - `wirefan_auth_failures_total` (counter: failed subscribe-token
     checks)
+  - `wirefan_rate_limited_total{scope, op}` (counter: requests a rate
+    limit refused. `scope` is whose limit it was, `conn`, `key_ip` or
+    `key`, and `op` is `publish` or `control`. Every series is exposed
+    at 0 from the start, so `rate()` sees the first refusal)
 - **slog**: log calls go through `log/slog`'s default logger. Nothing
   installs a handler, so Go's default applies: text lines on stderr,
   Info level and above. There is no handler or level selection in

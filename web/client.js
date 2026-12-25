@@ -601,8 +601,9 @@ function onClientError(err) {
   const op = err instanceof WirefanError ? err.op : undefined;
   if (code === 'RATE_LIMITED' || code === 'RATE_LIMITED_CONN') {
     if (!op || op === 'publish') refusePending();
+    // RATE_LIMITED covers the whole key and one address's share of it.
     showNotice(code === 'RATE_LIMITED'
-      ? 'Everyone here shares this demo key and it just hit its rate limit, so the server refused that one. Try again in a moment.'
+      ? 'Everyone here shares this demo key, and it or your network just hit its rate limit, so the server refused that one. Try again in a moment.'
       : 'This tab reached its per-connection limit. Try again in a moment.', 'warn');
     return;
   }

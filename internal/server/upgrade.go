@@ -87,6 +87,7 @@ type UpgradeDeps struct {
 	ReplayCache    *auth.ReplayCache
 	Fanout         fanout.Fanout
 	RateLimit      *ratelimit.Limiter
+	KeyIPLimit     *ratelimit.Limiter // optional, as in server.Deps
 	Policy         conn.Policy
 	Hub            *hub.Hub
 	// Draining reports whether shutdown has started; nil means never. While
@@ -326,6 +327,8 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ReplayCache:   h.deps.ReplayCache,
 		Fanout:        h.deps.Fanout,
 		RateLimit:     h.deps.RateLimit,
+		KeyIPLimit:    h.deps.KeyIPLimit,
+		IPKey:         ip,
 		Policy:        h.deps.Policy,
 		Hub:           h.deps.Hub,
 	})

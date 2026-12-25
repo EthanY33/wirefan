@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -144,6 +145,39 @@ func newFanout(kind string) (fanout.Fanout, error) {
 	}
 }
 
+// parseKeyIPLimit reads the limit on how much of one API key's budget a single
+// client address may use: requests per second from WIREFAN_KEY_IP_RATE and the
+// burst from WIREFAN_KEY_IP_BURST. A rate of 0 means no limit, which is the
+// default. Like WIREFAN_IP_CAP, a bad value is a warning and never stops the
+// server: a bad rate leaves the limit off, and a bad burst counts as unset,
+// which means twice the rate.
+func parseKeyIPLimit(rawRate, rawBurst string) (rate, burst int) {
+	rawRate, rawBurst = strings.TrimSpace(rawRate), strings.TrimSpace(rawBurst)
+	if rawRate == "" {
+		if rawBurst != "" {
+			slog.Warn("WIREFAN_KEY_IP_BURST does nothing without WIREFAN_KEY_IP_RATE", "value", rawBurst)
+		}
+		return 0, 0
+	}
+	// 31 bits, so that twice the rate fits in an int on a 32-bit platform too.
+	n, err := strconv.ParseInt(rawRate, 10, 31)
+	if err != nil || n <= 0 {
+		slog.Warn("invalid WIREFAN_KEY_IP_RATE, not limiting client addresses", "value", rawRate)
+		return 0, 0
+	}
+	rate = int(n)
+	burst = 2 * rate
+	if rawBurst != "" {
+		n, err := strconv.ParseInt(rawBurst, 10, 31)
+		if err != nil || n <= 0 {
+			slog.Warn("invalid WIREFAN_KEY_IP_BURST, using twice the rate", "value", rawBurst, "burst", burst)
+			return rate, burst
+		}
+		burst = int(n)
+	}
+	return rate, burst
+}
+
 func run(ctx context.Context, cfg appConfig) error {
 	st, err := openStore(cfg)
 	if err != nil {
@@ -171,6 +205,13 @@ func run(ctx context.Context, cfg appConfig) error {
 	defer func() { _ = fan.Close() }()
 	rl := ratelimit.New(100, 200, time.Hour)
 	defer rl.Close()
+	// Off, and nil, unless the operator set it. Client addresses come and go
+	// far more than keys do, so an idle one is forgotten sooner.
+	var keyIPLimit *ratelimit.Limiter
+	if rate, burst := parseKeyIPLimit(os.Getenv("WIREFAN_KEY_IP_RATE"), os.Getenv("WIREFAN_KEY_IP_BURST")); rate > 0 {
+		keyIPLimit = ratelimit.New(rate, burst, 10*time.Minute)
+		defer keyIPLimit.Close()
+	}
 	h := hub.New()
 	s := server.New(cfg.srv, server.Deps{
 		Store:         st,
@@ -179,6 +220,7 @@ func run(ctx context.Context, cfg appConfig) error {
 		SigningSecret: signingSecret,
 		Fanout:        fan,
 		RateLimit:     rl,
+		KeyIPLimit:    keyIPLimit,
 		Policy:        conn.PolicyDisconnect{},
 		Hub:           h,
 	})

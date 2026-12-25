@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -762,6 +765,170 @@ func TestSpammingConnCannotStarveKey(t *testing.T) {
 			sendJSON(t, victim, map[string]any{"type": "subscribe", "channel": "public-victim"})
 			if got := readJSON(t, victim); got["type"] != "subscribed" {
 				t.Fatalf("second conn on the key was starved: %+v", got)
+			}
+		})
+	}
+}
+
+// addressRefusal is the message for a request refused because its client
+// address has used up what it may take of the API key's budget.
+const addressRefusal = "too many requests from this address for this API key"
+
+// budget returns a limiter that gives every bucket n requests and never
+// refills it, so what gets through does not depend on how fast a test runs.
+func budget(t *testing.T, n int) *ratelimit.Limiter {
+	t.Helper()
+	l := ratelimit.New(0, n, time.Hour)
+	t.Cleanup(l.Close)
+	return l
+}
+
+// serveByAddress serves conns that share one registry and hub and the two
+// given limits, as the conns of one server do. The returned func dials one as
+// a client at address that uses apiKey, and reads its hello.
+func serveByAddress(t *testing.T, keyLimit, keyIPLimit *ratelimit.Limiter) func(apiKey, address string) *websocket.Conn {
+	t.Helper()
+	reg := registry.NewSyncMap()
+	h := hub.New()
+	fan := fanout.NewPerConn()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		client := r.URL.Query()
+		_ = Run(r.Context(), c, "01HTEST", client.Get("key"), Deps{
+			Registry:      reg,
+			SigningSecret: "test-signing-secret",
+			Fanout:        fan,
+			RateLimit:     keyLimit,
+			KeyIPLimit:    keyIPLimit,
+			IPKey:         client.Get("address"),
+			Policy:        PolicyDisconnect{},
+			Hub:           h,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return func(apiKey, address string) *websocket.Conn {
+		t.Helper()
+		client := url.Values{"key": {apiKey}, "address": {address}}
+		c := dialWS(t, strings.Replace(srv.URL, "http", "ws", 1)+"?"+client.Encode())
+		if got := readJSON(t, c); got["type"] != "connected" {
+			t.Fatalf("hello: %+v", got)
+		}
+		return c
+	}
+}
+
+// TestOneAddressCannotStarveSharedKey covers an API key that many people use,
+// such as the demo's. The per-conn limits keep one socket from using up the
+// key's budget (TestSpammingConnCannotStarveKey), but one visitor with two
+// sockets still could, and then nobody else on the key could even subscribe.
+// With the per-address limit on, that visitor runs out alone. The same traffic
+// with the limit off, which is the default, gets everyone refused, so it is
+// enough to do the harm.
+func TestOneAddressCannotStarveSharedKey(t *testing.T) {
+	const keyBudget, addressBudget = 40, 10
+	for _, tc := range []struct {
+		name       string
+		perAddress *ratelimit.Limiter
+		through    int      // how many of the flood's requests are let through
+		refusals   []string // the messages the rest of them get, sorted
+	}{
+		{"limit on", budget(t, addressBudget), addressBudget, []string{addressRefusal}},
+		{"limit off", nil, keyBudget, []string{"too many control ops", "too many publishes for this API key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dial := serveByAddress(t, budget(t, keyBudget), tc.perAddress)
+
+			// One visitor with two sockets, each inside its own limits: one
+			// publishes, the other unsubscribes. Every frame gets one reply.
+			pub, ctl := dial("shared-key", "203.0.113.5"), dial("shared-key", "203.0.113.5")
+			sendJSON(t, pub, map[string]any{"type": "subscribe", "channel": "public-flood"})
+			if got := readJSON(t, pub); got["type"] != "subscribed" {
+				t.Fatalf("the flooding visitor's subscribe: %+v", got)
+			}
+			through, refusals := 1, map[string]bool{}
+			for i := 0; i < 30; i++ {
+				sendJSON(t, pub, map[string]any{"type": "publish", "channel": "public-flood", "data": i})
+				sendJSON(t, ctl, map[string]any{"type": "unsubscribe", "channel": "public-never-held"})
+				for _, c := range []*websocket.Conn{pub, ctl} {
+					got := readJSON(t, c)
+					if got["type"] != "error" {
+						through++
+						continue
+					}
+					if got["code"] != "RATE_LIMITED" {
+						t.Fatalf("want RATE_LIMITED, got %+v", got)
+					}
+					refusals[got["message"].(string)] = true
+				}
+			}
+			if through != tc.through {
+				t.Errorf("%d of the flood's requests got through, want %d", through, tc.through)
+			}
+			if got := slices.Sorted(maps.Keys(refusals)); !slices.Equal(got, tc.refusals) {
+				t.Errorf("the rest were refused with %q, want %q", got, tc.refusals)
+			}
+
+			// Another visitor on the same key.
+			other := dial("shared-key", "203.0.113.6")
+			sendJSON(t, other, map[string]any{"type": "subscribe", "channel": "public-other"})
+			got := readJSON(t, other)
+			if tc.perAddress == nil {
+				wantError(t, got, "RATE_LIMITED", "subscribe", "public-other")
+				return
+			}
+			if got["type"] != "subscribed" {
+				t.Fatalf("another visitor's subscribe: %+v", got)
+			}
+			sendJSON(t, other, map[string]any{"type": "publish", "channel": "public-other", "data": 1})
+			if got := readJSON(t, other); got["type"] != "event" {
+				t.Fatalf("another visitor's publish: %+v", got)
+			}
+
+			// The limit is per key, so the first address can still use another.
+			elsewhere := dial("another-key", "203.0.113.5")
+			sendJSON(t, elsewhere, map[string]any{"type": "subscribe", "channel": "public-elsewhere"})
+			if got := readJSON(t, elsewhere); got["type"] != "subscribed" {
+				t.Fatalf("the same address on another key: %+v", got)
+			}
+		})
+	}
+}
+
+// TestAddressRefusalSpendsNoKeyBudget: a request refused for its address must
+// not come out of the key's budget as well. If it did, one address could still
+// use up the key's budget with requests that are all refused.
+func TestAddressRefusalSpendsNoKeyBudget(t *testing.T) {
+	const keyBudget, addressBudget = 40, 10
+	for _, op := range []string{"publish", "unsubscribe"} {
+		t.Run(op, func(t *testing.T) {
+			key := budget(t, keyBudget)
+			c := serveByAddress(t, key, budget(t, addressBudget))("test-key", "203.0.113.5")
+			sendJSON(t, c, map[string]any{"type": "subscribe", "channel": "public-x"})
+			if got := readJSON(t, c); got["type"] != "subscribed" {
+				t.Fatalf("subscribe: %+v", got)
+			}
+
+			// More than the key's whole budget, and inside the per-conn limits.
+			refused := 0
+			for i := 0; i < 60; i++ {
+				sendJSON(t, c, map[string]any{"type": op, "channel": "public-x", "data": i})
+				if got := readJSON(t, c); got["type"] == "error" {
+					refused++
+				}
+			}
+			if want := 60 - (addressBudget - 1); refused != want {
+				t.Errorf("%d of 60 requests refused, want %d", refused, want)
+			}
+
+			left := 0
+			for key.Allow("test-key") {
+				left++
+			}
+			if want := keyBudget - addressBudget; left != want {
+				t.Errorf("the key has %d requests left, want %d: only those let through may use its budget", left, want)
 			}
 		})
 	}

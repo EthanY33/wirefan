@@ -34,7 +34,8 @@ type Config struct {
 }
 
 // Deps bundles the long-lived dependencies a Server stitches together. All
-// fields are required.
+// fields are required except KeyIPLimit: nil means one client address may use
+// up the whole budget of an API key (see conn.Deps).
 type Deps struct {
 	Store         store.Store
 	AdminToken    string
@@ -42,6 +43,7 @@ type Deps struct {
 	SigningSecret string
 	Fanout        fanout.Fanout
 	RateLimit     *ratelimit.Limiter
+	KeyIPLimit    *ratelimit.Limiter
 	Policy        conn.Policy
 	Hub           *hub.Hub
 }
@@ -109,6 +111,7 @@ func New(cfg Config, deps Deps) *Server {
 		ReplayCache:    rc,
 		Fanout:         deps.Fanout,
 		RateLimit:      deps.RateLimit,
+		KeyIPLimit:     deps.KeyIPLimit,
 		Policy:         deps.Policy,
 		Hub:            deps.Hub,
 		Draining:       s.health.Draining,

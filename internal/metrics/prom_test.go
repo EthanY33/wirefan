@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -112,6 +113,7 @@ func TestExpositionNamesAndHelp(t *testing.T) {
 		"wirefan_broadcast_latency_seconds": dto.MetricType_HISTOGRAM,
 		"wirefan_upgrade_rejected_total":    dto.MetricType_COUNTER,
 		"wirefan_auth_failures_total":       dto.MetricType_COUNTER,
+		"wirefan_rate_limited_total":        dto.MetricType_COUNTER,
 	}
 	for name, typ := range want {
 		f, ok := got[name]
@@ -132,6 +134,39 @@ func TestExpositionNamesAndHelp(t *testing.T) {
 		}
 		if strings.HasSuffix(name, "_total") && f.GetType() != dto.MetricType_COUNTER {
 			t.Errorf("family %s is a %v but carries the counter-only _total suffix", name, f.GetType())
+		}
+	}
+}
+
+// TestSeriesExposedBeforeFirstEvent pins the label values of the counters that
+// expose every series from the start. A series that first shows up with its
+// first event is already at 1 by then, so rate() over it misses that event.
+func TestSeriesExposedBeforeFirstEvent(t *testing.T) {
+	Register()
+	fams, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	got := map[string][]string{}
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			var labels []string
+			for _, l := range m.GetLabel() {
+				labels = append(labels, l.GetName()+"="+l.GetValue())
+			}
+			got[f.GetName()] = append(got[f.GetName()], strings.Join(labels, ","))
+		}
+	}
+
+	for name, want := range map[string][]string{
+		"wirefan_rate_limited_total": {
+			"op=control,scope=conn", "op=control,scope=key", "op=control,scope=key_ip",
+			"op=publish,scope=conn", "op=publish,scope=key", "op=publish,scope=key_ip",
+		},
+	} {
+		slices.Sort(got[name])
+		if !slices.Equal(got[name], want) {
+			t.Errorf("%s has series %q, want %q", name, got[name], want)
 		}
 	}
 }

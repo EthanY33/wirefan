@@ -551,6 +551,13 @@ client:
   `ws upgrade failed` warning in the log.
 - `wirefan_auth_failures_total` (counter): failed subscribe-token checks
   on `private-`/`presence-` channels.
+- `wirefan_rate_limited_total{scope, op}` (counter): requests a rate
+  limit refused; the client gets `RATE_LIMITED` or `RATE_LIMITED_CONN`.
+  `scope` is whose limit it was: `conn` (one connection), `key_ip` (one
+  client address on one API key; stays 0 unless you set
+  `WIREFAN_KEY_IP_RATE`) or `key` (a whole API key, so every client on
+  that key is refused until its budget refills). `op` is `publish`, or
+  `control` for a subscribe or unsubscribe.
 
 The read-only `_wirefan-stats` channel publishes a subset of these over
 WebSocket every 5 seconds: `connections`, `channels`, `published`
@@ -867,6 +874,11 @@ which bounds a month's egress under that free allowance, and a backstop
 that restores the cap if it disappears and stops Caddy and wirefan if a
 month's egress still passes a limit. It also sets `WIREFAN_IP_CAP=60`.
 
+A public key also has one message budget that all its visitors share, and
+one of them could use up all of it. Set `WIREFAN_KEY_IP_RATE=20` and
+`WIREFAN_KEY_IP_BURST=64` in `/etc/wirefan/env` to limit what each client
+address can take. `deploy/.env.example` says what to check first.
+
 ## Cross-references
 
 - `deploy/provision.sh`: the fresh-box script (step 5).
@@ -876,7 +888,8 @@ month's egress still passes a limit. It also sets `WIREFAN_IP_CAP=60`.
 - `deploy/caddy-hardening.conf`: drop-in that tightens Caddy's own unit.
 - `deploy/demo/`: the public demo's egress controls (Appendix D).
 - `deploy/.env.example`: documents `WIREFAN_TRUSTED_PROXIES`,
-  `WIREFAN_STATE_DIR`, `WIREFAN_IP_CAP`, `WIREFAN_ADMIN_TOKEN`.
+  `WIREFAN_STATE_DIR`, `WIREFAN_IP_CAP`, `WIREFAN_ADMIN_TOKEN`,
+  `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`.
 - `.github/workflows/release.yml`: builds the release binaries on tag push.
 - `docs/PROTOCOL.md`: wire protocol clients implement.
 - `docs/DESIGN.md`: runtime architecture, fanout, backpressure.

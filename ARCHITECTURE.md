@@ -115,8 +115,10 @@ numbers do not).
    context and calls `parseFlags` (`--version` prints and exits).
 2. `cmd/wirefan/main.go: run`: opens the store, resolves the admin token,
    generates the per-boot token-signing secret, picks the registry and
-   fanout, builds the per-key rate limiter, the `hub.Hub` and the server
-   (with `conn.PolicyDisconnect{}` as the backpressure policy). It starts
+   fanout, builds the per-key rate limiter (and, if `WIREFAN_KEY_IP_RATE`
+   is set, the one per client address on a key: `parseKeyIPLimit`), the
+   `hub.Hub` and the server (with `conn.PolicyDisconnect{}` as the
+   backpressure policy). It starts
    `hub.PublishStatsLoop` (a `_wirefan-stats` event every 5 s, sent with
    `hub.Broadcast` directly, not through the fanout) and
    `registry.SweepLoop` (removes channels with no subscribers once a
@@ -141,7 +143,8 @@ numbers do not).
    per-IP connection cap (`defaultIPCap`, overridable via
    `WIREFAN_IP_CAP`; IPv6 clients count per /64, see `ipCapKey`; 429),
    upgrades via `coder/websocket` (which enforces `--allowed-origins`),
-   mints a ULID `socket_id`, and hands off to `conn.Run`.
+   mints a ULID `socket_id`, and hands off to `conn.Run`, along with the
+   client address the cap counted by.
 6. `internal/conn/conn.go: Run`: builds the `Conn` with its per-conn rate
    limiters and registers it with the Hub (`Hub.Add` refuses a conn whose
    key `Hub.CloseKey` already closed, and Run sends it that close). It
@@ -161,7 +164,9 @@ numbers do not).
    `ValidateChannelName`, and dispatches on `type`:
    - `subscribe` → `handleSubscribe`. Rejects reserved `_*` channels
      except the read-only `_wirefan-stats` carve-out, and charges the
-     per-conn control bucket, then the per-key bucket (`allowControl`).
+     per-conn control bucket, then the shared ones (`allowControl`,
+     `allowKey`): the client address's on that key, if that limit is on,
+     and the key's.
      A channel the conn already holds is acked without a token.
      `private-*` and `presence-*` channels (`ChannelRequiresAuth`) need a
      socket-bound HMAC token, verified by `auth.VerifyTokenAgainst`
@@ -171,7 +176,7 @@ numbers do not).
      deleted the channel in between.
    - `publish` → `handlePublish`. Rejects reserved `_*` channels,
      requires prior subscription, charges the per-conn publish bucket,
-     then the per-key bucket, encodes the event with `marshalFrame`
+     then the shared ones (`allowKey`), encodes the event with `marshalFrame`
      (ULID `id`, no HTML escaping), then calls `Fanout.Broadcast`.
    - `unsubscribe` → `handleUnsubscribe`. Charges the same buckets as
      subscribe, drops the subscription and acks.
@@ -213,7 +218,7 @@ numbers do not).
     listener, then the public one (5 s each; whatever HTTP requests are
     still open then are closed, not reported as an error), closes the fanout (the sharded pool
     finishes its queued broadcasts), and returns. `run`'s deferred calls
-    then close the rate limiter and the store.
+    then close the rate limiters and the store.
 
 ### Where each metric is recorded
 
@@ -230,6 +235,7 @@ only counters end in `_total`.
 | `wirefan_messages_dropped_total{reason}` | counter | `internal/conn/handler.go: Conn.Send` (`slow_consumer`) |
 | `wirefan_upgrade_rejected_total{reason}` | counter | `internal/server/upgrade.go: ServeHTTP` (`bad_key`, `store_error`, `phantom_cap`, `draining`) |
 | `wirefan_auth_failures_total` | counter | `internal/conn/handler.go: handleSubscribe` |
+| `wirefan_rate_limited_total{scope, op}` | counter | `internal/conn/handler.go: sendRateLimited` (`conn`, `key_ip`, `key`; `publish`, `control`) |
 
 `metrics.SnapshotBasic` reads the same collectors for the
 `_wirefan-stats` payload.
@@ -264,9 +270,10 @@ only counters end in `_total`.
 | Add a new HTTP route                | `internal/server/rest.go` (`RegisterPublic` / `RegisterAdmin`), or `server.go: New` for top-level |
 | Tune backpressure / write a Policy  | `internal/conn/policy.go`; the active policy is set in `cmd/wirefan/main.go: run` (no flag) |
 | Tune the per-key rate limit         | `ratelimit.New(100, 200, time.Hour)` in `cmd/wirefan/main.go: run` |
+| Limit one client address on a key   | `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST` env (`cmd/wirefan/main.go: parseKeyIPLimit`; charged in `internal/conn/handler.go: allowKey`) |
 | Tune the per-conn rate limits       | `internal/conn/conn.go` constants (`defaultConnPublishRate`, `defaultConnControlRate`, ...) |
 | Change keepalive timing             | `internal/conn/conn.go`: `pingInterval`, `pongWait` (package vars; there is no read deadline) |
-| Add a Prometheus metric             | `internal/metrics/prom.go` (declare the collector and add it to `realRegister`) |
+| Add a Prometheus metric             | `internal/metrics/prom.go` (declare the collector and add it to `realRegister`, with every label value it can have) |
 | Modify the wire format              | `internal/conn/handler.go` **and update `docs/PROTOCOL.md`**; check `docs/COMPATIBILITY.md` first |
 | Encode a new outbound frame         | `internal/conn/handler.go: marshalFrame` (no HTML escaping)  |
 | Tweak resource limits (channels/subs)| `internal/conn/conn.go` constants; channel-name cap `maxChannelNameLen` in `handler.go`; 64 KiB message cap in `pumps.go: readPump` |
@@ -305,7 +312,7 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/server/rest_test.go`: key admin, revoke closing live conns,
   `/v1/auth/sign` input checks.
 - `internal/server/upgrade_test.go`: key check, trusted proxies and
-  `X-Forwarded-For`, per-IP cap (IPv6 by /64).
+  `X-Forwarded-For`, per-IP cap and per-address rate limit (IPv6 by /64).
 - `internal/server/auth_refusal_test.go`: the refusing side of the
   credential checks (wrong secret, revoked key, wrong admin token,
   disallowed Origin, replayed token).
@@ -317,6 +324,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   limits, error-frame `op`/`channel`, payloads not inflated by escaping.
 - `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
   messages into `handle` and the rules for every frame that comes out.
+- `internal/conn/metrics_test.go`: each refusal by a rate limit counted
+  once, under the limit that refused it.
 - `internal/conn/pumps_test.go`: keepalive.
   `TestKeepaliveIdleReaderOutlivesOldCutoff` runs for 65 s at the
   production timers; `-short` skips it.
@@ -341,7 +350,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/auth/token_fuzz_test.go`: tokens with one byte changed, one
   token used 64 times at once, `FuzzVerifyToken`.
 - `cmd/wirefan/main_test.go`: flag parsing, `--version`, boot and clean
-  exit, SQLite keys surviving a restart.
+  exit, SQLite keys surviving a restart, the per-address limit from the
+  environment.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process
   against a real upgrade handler and checks its exit codes 0, 2, 3, 5, 6
   and 7 and its `SUMMARY` line. Also checks that a blocked publisher catches

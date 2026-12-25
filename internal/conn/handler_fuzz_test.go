@@ -111,6 +111,8 @@ func FuzzHandle(f *testing.F) {
 			replayCache:   auth.NewReplayCache(),
 			fanout:        fanout.NewPerConn(),
 			rateLimit:     rl,
+			keyIPLimit:    rl,
+			keyIPBucket:   "fuzz-key|203.0.113.5",
 			connRate:      rate.NewLimiter(rate.Inf, 0),
 			controlRate:   rate.NewLimiter(rate.Inf, 0),
 			policy:        PolicyDisconnect{},

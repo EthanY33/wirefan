@@ -47,6 +47,15 @@ exactly what that covers.
 
 ### Added
 
+- `WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` limit how much of one API
+  key's message budget a single client address may use, so one visitor cannot
+  use up a key that many people share, such as a public demo key. The address
+  that goes over gets `RATE_LIMITED`, and everyone else on the key is not
+  affected. Off unless you set the rate. Before turning it on, read the notes
+  in `deploy/.env.example`: `WIREFAN_TRUSTED_PROXIES` has to be right.
+- The metric `wirefan_rate_limited_total` counts the requests that a rate
+  limit refused, by whose limit it was (`scope`: `conn`, `key_ip` or `key`)
+  and by kind (`op`: `publish` or `control`).
 - `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
   that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
   "Idle connections"; no result is published yet. The raw files of every run

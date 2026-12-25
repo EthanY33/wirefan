@@ -225,11 +225,10 @@ func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
 	// Per-conn bucket first: a publish this socket's own limit rejects must
 	// not also spend the per-key budget every other conn on the key shares.
 	if !c.connRate.Allow() {
-		c.sendOpError(msg, "RATE_LIMITED_CONN", "too many publishes on this connection")
+		c.sendRateLimited(msg, "conn", "too many publishes on this connection")
 		return
 	}
-	if !c.rateLimit.Allow(c.apiKeyID) {
-		c.sendOpError(msg, "RATE_LIMITED", "too many publishes for this API key")
+	if !c.allowKey(msg, "too many publishes for this API key") {
 		return
 	}
 	id := ulid.Make().String()
@@ -251,19 +250,49 @@ func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
 }
 
 // allowControl charges a subscribe or unsubscribe to the per-conn control
-// bucket and then the shared per-key bucket, answering msg with the matching
-// error when either is empty. The per-conn check comes first so one socket
+// bucket and then the shared ones (allowKey), answering msg with the matching
+// error when one is empty. The per-conn check comes first so one socket
 // spamming control frames exhausts only its own budget, never the key's.
 func (c *Conn) allowControl(msg incoming) bool {
 	if !c.controlRate.Allow() {
-		c.sendOpError(msg, "RATE_LIMITED_CONN", "too many control ops on this connection")
+		c.sendRateLimited(msg, "conn", "too many control ops on this connection")
+		return false
+	}
+	return c.allowKey(msg, "too many control ops")
+}
+
+// allowKey charges msg to the buckets this conn shares with others: the one
+// for its client address on its API key, if that limit is on, and then the
+// one for the whole key. When one is empty it answers msg and returns false;
+// keyMessage is what the client reads if it is the key's. The address comes
+// first so that one address, refused, takes nothing more from the budget
+// everyone on the key shares.
+func (c *Conn) allowKey(msg incoming, keyMessage string) bool {
+	if c.keyIPLimit != nil && !c.keyIPLimit.Allow(c.keyIPBucket) {
+		c.sendRateLimited(msg, "key_ip", "too many requests from this address for this API key")
 		return false
 	}
 	if !c.rateLimit.Allow(c.apiKeyID) {
-		c.sendOpError(msg, "RATE_LIMITED", "too many control ops")
+		c.sendRateLimited(msg, "key", keyMessage)
 		return false
 	}
 	return true
+}
+
+// sendRateLimited counts and answers a msg that a rate limit refused. scope
+// says whose limit it was, as a label of wirefan_rate_limited_total: "conn",
+// "key_ip" or "key".
+func (c *Conn) sendRateLimited(msg incoming, scope, message string) {
+	op := "control"
+	if msg.Type == "publish" {
+		op = "publish"
+	}
+	metrics.RateLimited.WithLabelValues(scope, op).Inc()
+	code := "RATE_LIMITED"
+	if scope == "conn" {
+		code = "RATE_LIMITED_CONN"
+	}
+	c.sendOpError(msg, code, message)
 }
 
 func (c *Conn) handleUnsubscribe(msg incoming) {

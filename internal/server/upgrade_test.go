@@ -363,6 +363,76 @@ func TestIPCapKeysIPv6By64(t *testing.T) {
 	mustCap("::ffff:203.0.113.5", "the IPv4-mapped form of a capped IPv4 address")
 }
 
+// TestKeyIPLimitCountsIPv6By64 proves the limit on what one client address may
+// use of an API key's budget tells clients apart the way the per-IP connection
+// cap does (TestIPCapKeysIPv6By64): an IPv6 client by its /64, an IPv4 client
+// by its full address.
+func TestKeyIPLimitCountsIPv6By64(t *testing.T) {
+	t.Setenv("WIREFAN_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
+	ctx := context.Background()
+	s := store.NewMemory()
+	secret, _ := auth.GenerateSecret()
+	k, _ := s.CreateKey(ctx, "t", auth.HashSecret(secret))
+	rl := ratelimit.New(100, 200, time.Hour)
+	t.Cleanup(rl.Close)
+	// One request for each address, and never another.
+	perAddress := ratelimit.New(0, 1, time.Hour)
+	t.Cleanup(perAddress.Close)
+	srv := httptest.NewServer(NewUpgradeHandler(UpgradeDeps{
+		Store:          s,
+		AllowedOrigins: []string{"*"},
+		Registry:       registry.NewSyncMap(),
+		SigningSecret:  "test-signing-secret",
+		Fanout:         fanout.NewPerConn(),
+		RateLimit:      rl,
+		KeyIPLimit:     perAddress,
+		Policy:         conn.PolicyDisconnect{},
+		Hub:            hub.New(),
+	}))
+	t.Cleanup(srv.Close)
+	wsURL := strings.Replace(srv.URL, "http", "ws", 1) + "/v1/connect?key=" + k.ID
+
+	// subscribeFrom opens a socket that claims to come from client and returns
+	// the reply to its first request.
+	subscribeFrom := func(client string) string {
+		t.Helper()
+		hdr := http.Header{}
+		hdr.Set("X-Forwarded-For", client)
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+		if err != nil {
+			t.Fatalf("dial from %s: %v", client, err)
+		}
+		defer func() { _ = c.CloseNow() }()
+		if _, _, err := c.Read(ctx); err != nil { // connected hello
+			t.Fatalf("hello from %s: %v", client, err)
+		}
+		if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","channel":"public-x"}`)); err != nil {
+			t.Fatalf("subscribe from %s: %v", client, err)
+		}
+		_, reply, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("reply to %s: %v", client, err)
+		}
+		return string(reply)
+	}
+
+	const allowed = `"type":"subscribed"`
+	const refused = `"message":"too many requests from this address for this API key"`
+	for _, tc := range []struct{ client, who, want string }{
+		{"2001:db8:1:2::1", "first IPv6 client", allowed},
+		{"2001:db8:1:2:ffff:ffff:ffff:9", "another address in the same /64", refused},
+		{"2001:db8:1:3::1", "a different /64", allowed},
+		{"203.0.113.5", "first IPv4 client", allowed},
+		{"203.0.113.6", "an IPv4 neighbor", allowed},
+		{"203.0.113.5", "the same IPv4 address again", refused},
+		{"::ffff:203.0.113.5", "the IPv4-mapped form of the same address", refused},
+	} {
+		if got := subscribeFrom(tc.client); !strings.Contains(got, tc.want) {
+			t.Errorf("%s (%s): got %s, want %s", tc.who, tc.client, got, tc.want)
+		}
+	}
+}
+
 func TestIPCapKey(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"203.0.113.5", "203.0.113.5"},

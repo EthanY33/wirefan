@@ -73,6 +73,10 @@ var (
 		Name: "wirefan_auth_failures_total",
 		Help: "Failed subscribe-token checks on private- and presence- channels.",
 	})
+	RateLimited = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "wirefan_rate_limited_total",
+		Help: "Requests refused by a rate limit, by whose limit it was (scope: conn for one connection, key_ip for one client address on one API key, key for a whole API key) and what was refused (op: publish, or control for subscribe and unsubscribe).",
+	}, []string{"scope", "op"})
 )
 
 // readValue extracts the current value from a gauge or counter collector by
@@ -151,5 +155,13 @@ func realRegister() {
 		Latency,
 		UpgradeRej,
 		AuthFails,
+		RateLimited,
 	)
+	// Expose every series at 0 from the start. A series that first shows up
+	// with its first event is already at 1 by then, so rate() misses that event.
+	for _, scope := range []string{"conn", "key_ip", "key"} {
+		for _, op := range []string{"publish", "control"} {
+			RateLimited.WithLabelValues(scope, op)
+		}
+	}
 }

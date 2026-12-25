@@ -92,6 +92,8 @@ type Conn struct {
 	replayCache   *auth.ReplayCache
 	fanout        fanout.Fanout
 	rateLimit     *ratelimit.Limiter // per-API-key bucket; shared across all conns owned by the key
+	keyIPLimit    *ratelimit.Limiter // what one client address may use of rateLimit's bucket; nil means no such limit
+	keyIPBucket   string             // the bucket in keyIPLimit that this conn's key and client address share
 	connRate      *rate.Limiter      // per-conn publish bucket; charged before rateLimit
 	controlRate   *rate.Limiter      // per-conn subscribe/unsubscribe bucket; charged before rateLimit
 	policy        Policy
@@ -180,16 +182,21 @@ func WithNetConn(ctx context.Context, nc net.Conn) context.Context {
 }
 
 // Deps bundles the long-lived dependencies a Conn needs. All fields except
-// ReplayCache are required; ReplayCache may be nil to disable subscribe-token
-// replay protection (used by tests — production callers pass a process-wide
-// cache so a leaked subscribe token cannot be reused within its 5-minute
-// window).
+// ReplayCache, KeyIPLimit and IPKey are required. ReplayCache may be nil to
+// disable subscribe-token replay protection (used by tests; production callers
+// pass a process-wide cache so a leaked subscribe token cannot be reused within
+// its 5-minute window). KeyIPLimit limits how much of an API key's budget
+// (RateLimit) one client address may use; nil means no such limit. IPKey is
+// this conn's client address in the form the per-IP connection cap counts by,
+// and only KeyIPLimit uses it.
 type Deps struct {
 	Registry      registry.Registry
 	SigningSecret string
 	ReplayCache   *auth.ReplayCache
 	Fanout        fanout.Fanout
 	RateLimit     *ratelimit.Limiter
+	KeyIPLimit    *ratelimit.Limiter
+	IPKey         string
 	Policy        Policy
 	Hub           *hub.Hub
 }
@@ -209,6 +216,8 @@ func Run(ctx context.Context, ws *websocket.Conn, socketID, apiKeyID string, d D
 		replayCache:   d.ReplayCache,
 		fanout:        d.Fanout,
 		rateLimit:     d.RateLimit,
+		keyIPLimit:    d.KeyIPLimit,
+		keyIPBucket:   apiKeyID + "|" + d.IPKey,
 		connRate:      rate.NewLimiter(rate.Limit(defaultConnPublishRate), defaultConnPublishBurst),
 		controlRate:   rate.NewLimiter(rate.Limit(defaultConnControlRate), defaultConnControlBurst),
 		policy:        d.Policy,
