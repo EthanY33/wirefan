@@ -363,10 +363,11 @@ sudo sed 's/^/Authorization: Bearer /' /var/lib/wirefan/admin.token |
 The `secret` is shown **once**; store it in the config of your app server,
 which needs it to sign tokens for `private-`/`presence-` channels
 (`POST /v1/auth/sign`) and to publish without a WebSocket
-(`POST /v1/publish`). Browsers connect with the key `id` alone and must never
-get the secret. With the `id` of this key a browser can publish as well. "A key
-that can only listen" below shows how to prevent that. Keys persist in SQLite
-at `/var/lib/wirefan/wirefan.db` and survive restarts and upgrades.
+(`POST /v1/publish`, which releases up to v1.0.2 do not have). Browsers
+connect with the key `id` alone and must never get the secret. With the `id`
+of this key a browser can publish as well. "A key that can only listen" below
+shows how to prevent that. Keys persist in SQLite at
+`/var/lib/wirefan/wirefan.db` and survive restarts and upgrades.
 
 To list the keys, without their secrets, and to revoke one:
 
@@ -684,7 +685,7 @@ Keep the `-u wirefan`, here and in the script below. That user owns the
 directory, so somebody who has broken into wirefan could trick a command that
 runs as root into writing a file somewhere else.
 
-Releases up to v1.0.2 do not have the command and answer with an error about
+Releases up to v1.0.2 do not have `wirefan db` and answer with an error about
 `--allowed-origins`. With one of those, stop wirefan while you copy
 `wirefan.db`. After a clean stop there is no `wirefan.db-wal`, and that one
 file holds everything.
@@ -859,6 +860,9 @@ increase(wirefan_conn_closed_total{reason="slow_consumer"}[10m]) > 10
 increase(wirefan_upgrade_rejected_total{reason="store_error"}[5m]) > 0
 ```
 
+Releases up to v1.0.2 do not have these series, so the alerts never fire
+there.
+
 The read-only `_wirefan-stats` channel publishes a subset of these over
 WebSocket every 5 seconds: `connections`, `channels`, `published`
 (also sent as `messages_published_total`), and `dropped` (summed across
@@ -985,6 +989,9 @@ sudo journalctl -u wirefan | grep audit=true
 sudo journalctl -u wirefan | grep admin.auth_failed   # failed admin logins only
 ```
 
+Releases up to v1.0.2 log none of this, so an empty result proves nothing
+there.
+
 A key's secret, the admin token and a wrong token somebody presented are
 never logged. Neither are credentials refused on the public listener, since
 anybody can send those; refused upgrades are counted in
@@ -996,6 +1003,8 @@ Two flags change what wirefan logs. Add them to `ExecStart` in
 `/etc/systemd/system/wirefan.service`, then run
 `sudo systemctl daemon-reload && sudo systemctl restart wirefan`. A
 `provision.sh` re-run rewrites the unit, so re-apply them afterwards.
+Releases up to v1.0.2 do not have the flags in this step and do not start
+with them.
 
 - `--log-level=debug|info|warn|error` (default `info`): the lowest level
   that is logged. `debug` adds a `conn closed` line when a connection ends,
@@ -1050,7 +1059,8 @@ Add the ones you need to the end of the `ExecStart` command in
 Then run `sudo systemctl daemon-reload && sudo systemctl restart wirefan`.
 wirefan does not start with a value outside the range, and the error names
 the flag and the range. A `provision.sh` re-run rewrites the unit, so add
-the flags again afterwards.
+the flags again afterwards. Releases up to v1.0.2 do not start with these
+flags and do not have `POST /v1/publish`.
 
 What raising one costs:
 
@@ -1262,10 +1272,10 @@ sudo journalctl -u wirefan --since "10 min ago" | grep WIREFAN_TRUSTED_PROXIES
 # expect: no output (--log-level=error would hide the warning)
 ```
 
-A list that is valid but incomplete or out of date produces no warning,
-so also check that
-`wirefan_upgrade_rejected_total{reason="phantom_cap"}` (the per-IP cap)
-is not climbing with real traffic, and neither is
+Releases up to v1.0.2 ignore such an entry without a warning. A list that is
+valid but incomplete or out of date produces none in any release, so also
+check that `wirefan_upgrade_rejected_total{reason="phantom_cap"}` (the per-IP
+cap) is not climbing with real traffic, and neither is
 `wirefan_rate_limited_total{scope="key_ip"}` if you set
 `WIREFAN_KEY_IP_RATE`.
 
@@ -1386,7 +1396,8 @@ month's egress still passes a limit. It also sets `WIREFAN_IP_CAP=60`.
 A public key also has one message budget that all its visitors share, and
 one of them could use up all of it. Set `WIREFAN_KEY_IP_RATE=20` and
 `WIREFAN_KEY_IP_BURST=64` in `/etc/wirefan/env` to limit what each client
-address can take. `deploy/.env.example` says what to check first.
+address can take. `deploy/.env.example` says what to check first. Releases up
+to v1.0.2 ignore both variables without a warning.
 
 ## Cross-references
 
