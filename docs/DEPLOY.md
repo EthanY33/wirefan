@@ -378,6 +378,8 @@ Revocation takes effect at once: new connections, sign requests and publishes
 over HTTP with that key are refused with `401`, and sockets already open under
 it are closed with WebSocket close code `1008`, reason `key revoked` (the
 closes run in the background, so they can finish just after the command does).
+To give a key a new secret and keep the key, see "Replace the secret of a key"
+below.
 
 End-to-end pub/sub check from your laptop:
 
@@ -484,6 +486,67 @@ cannot be changed later, so make another key if you need other ones.
 
 Releases up to v1.0.2 answer `400` to a request with `scopes`.
 
+### Replace the secret of a key
+
+A key can get a new secret and keep its `id`. The web page then stays as it is
+and nobody is disconnected; only your app server needs the new secret.
+`wirefan keys` has no command for this, so send the request yourself, on the
+server. `wirefan keys list` shows the `<key-id>`. If you set
+`WIREFAN_ADMIN_TOKEN` or use Docker, "Requests to the admin API" above has the
+first line that you need instead.
+
+**If you want to change it, and nothing has leaked:**
+
+```bash
+sudo sed 's/^/Authorization: Bearer /' /var/lib/wirefan/admin.token |
+    curl -s -H @- -X POST "http://127.0.0.1:6060/v1/keys/<key-id>/rotate"
+# expect: {"id":"01...","name":"production-app","secret":"<hex>","previous_valid_until":"2026-12-26T09:15:04.123Z"}
+```
+
+The new secret is shown **once**. The old one works for another 24 hours, until
+`previous_valid_until`, so give your app server the new one before then.
+`/rotate?grace=72h` makes that three days, and `720h` is the most. Do not
+rotate again before the app server has the new secret. Only the last two secrets
+of a key work, so the one it still uses would stop at once.
+
+**If the secret has leaked,** whoever has it can publish to your channels and
+let themselves into the private ones:
+
+1. If a web page uses the `id` of this key, replace the secret with `?grace=0`,
+   so that the leaked one stops now and not in 24 hours:
+
+   ```bash
+   sudo sed 's/^/Authorization: Bearer /' /var/lib/wirefan/admin.token |
+       curl -s -H @- -X POST "http://127.0.0.1:6060/v1/keys/<key-id>/rotate?grace=0"
+   # expect: {"id":"01...","name":"production-app","secret":"<hex>"}
+   ```
+
+   If the answer has a `previous_valid_until`, the leaked secret still works.
+
+   If only your app server uses this key, as in "A key that can only listen",
+   its `id` was not public and has leaked too, and with that alone anybody can
+   still connect and publish. Make a new key for the app server instead, and
+   revoke this one.
+2. Give your app server the new secret, or the new key. Until it has that, it
+   gets `401`, so it cannot publish and nobody new gets into a `private-` or
+   `presence-` channel. Open connections and public channels carry on.
+3. Then restart wirefan, also if you revoked the key:
+
+   ```bash
+   sudo systemctl restart wirefan
+   ```
+
+   Whoever had the secret can still be in a private channel. Replacing a secret
+   closes no connection, and revoking a key closes only those opened with its
+   `id`, while a token works on a connection opened with any key. The restart
+   disconnects everybody and voids every token signed so far. Your visitors'
+   clients reconnect and get new tokens from your app server.
+
+   If this cannot wait for step 2, restart right after step 1 instead. Private
+   channels then fail for everybody until your app server has the new secret.
+
+Releases up to v1.0.2 answer `404` to this request.
+
 ---
 
 ## 7. Upgrade
@@ -586,8 +649,10 @@ exit
 This rolls back data, not just code. Every API key minted since the
 upgrade is lost (its clients get `401` until you mint a replacement),
 and every key revoked since the upgrade is valid again, so revoke those
-once more. The migrated database stays in `/root/wirefan-migrated-db`
-for reference.
+once more. A key whose secret was replaced since then has its old secret
+again, so your app server gets `401` until it uses that one. If the old
+secret had leaked, revoke the key instead. The migrated database stays in
+`/root/wirefan-migrated-db` for reference.
 
 ---
 
@@ -681,7 +746,9 @@ replayed on top of the restored file.
 A restore puts the keys back to the moment of the backup. Every API key
 minted since then is lost (its clients get `401` until you mint a
 replacement), and every key revoked since then is valid again, so revoke
-those once more (step 6).
+those once more (step 6). A key whose secret was replaced since then has its
+old secret again, and your app server gets `401` with the new one, so replace
+it once more too.
 
 Back up `admin.token` once (or set `WIREFAN_ADMIN_TOKEN` in
 `/etc/wirefan/env` and treat that file as the secret to manage). If you
@@ -896,6 +963,7 @@ the admin listener:
 | Event | Level | Other fields | Logged when |
 |---|---|---|---|
 | `key.create` | info | `key_id`, `name` | a key was created |
+| `key.rotate` | info | `key_id`, `grace` | a key got a new secret; the old one works for the time in `grace` (`0s`: it stopped) |
 | `key.revoke` | info | `key_id`, `connections_closed` | a key was revoked |
 | `admin.auth_failed` | warn | `method`, `path` | a request got `401`: its admin token was missing or wrong |
 
@@ -919,11 +987,11 @@ Two flags change what wirefan logs. Add them to `ExecStart` in
 
 - `--log-level=debug|info|warn|error` (default `info`): the lowest level
   that is logged. `debug` adds a `conn closed` line when a connection ends,
-  with the error that ended it. `warn` and `error` hide the `key.create`
-  and `key.revoke` lines above, and the `wirefan starting` line with the
-  version (step 7). `error` also hides every warning: `admin.auth_failed`,
-  `ws upgrade failed` (step 9) and those about a bad value in
-  `/etc/wirefan/env`, such as a `WIREFAN_TRUSTED_PROXIES` entry or
+  with the error that ended it. `warn` and `error` hide the `key.create`,
+  `key.rotate` and `key.revoke` lines above, and the `wirefan starting`
+  line with the version (step 7). `error` also hides every warning:
+  `admin.auth_failed`, `ws upgrade failed` (step 9) and those about a bad
+  value in `/etc/wirefan/env`, such as a `WIREFAN_TRUSTED_PROXIES` entry or
   `WIREFAN_KEY_IP_RATE`, so the check in C.1 needs `warn` or lower.
 - `--log-format=text|json` (default `text`): `json` writes one JSON object
   per line, for a log collector. The events above are then found with

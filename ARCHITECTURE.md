@@ -202,9 +202,10 @@ numbers do not).
 
    An app server can also publish without a connection.
    `internal/server/rest.go: publish` (`POST /v1/publish`) checks the key's
-   secret (`authKey`, as `sign` does), the body and the key's scopes, charges
-   only the key's bucket, finds the channel with `registry.Lookup` and ends in
-   the same `conn.Publish`.
+   secret before and after it reads the body (`authKey` and `recheckKey`, as
+   `sign` does), then the body and the key's scopes, charges only the key's
+   bucket, finds the channel with `registry.Lookup` and ends in the same
+   `conn.Publish`.
 
 **Fanout.**
 
@@ -324,6 +325,7 @@ only counters end in `_total`.
 | Add an admin REST endpoint          | `internal/server/rest.go: RestHandler.RegisterAdmin` (wrap it in `requireAdmin`; if it changes something, log it with `audit`) |
 | Modify shutdown behavior            | `internal/server/server.go: Server.Run` + `internal/hub/hub.go: Drain` |
 | Modify what a key revoke does       | `internal/server/rest.go: revoke` + `internal/hub/hub.go: CloseKey` |
+| Change how a key gets a new secret  | `internal/server/rest.go: rotate`, `rotateGrace`, and `checkSecret` for which secrets work; `RotateSecret` in both stores |
 | Add a reason for the server to close a conn | `internal/conn/conn.go: closeCauses`, `internal/metrics/prom.go: realRegister`; the reasons are listed in `docs/PROTOCOL.md` §8 and `docs/DEPLOY.md` §9 |
 | Sign HMAC channel tokens            | `internal/auth/token.go` (MAC layout in `macPayload`)  |
 | Limit something else per API key    | `internal/auth/scopes.go: Scopes`, `ParseScopes`; `parseScopes` in `internal/server/rest.go` checks those of a new key; the four handlers under "Cross-package seams"; `docs/PROTOCOL.md` §13.2 |
@@ -361,6 +363,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/server/scopes_test.go`: keys that may only listen or use only some
   channels, from the admin API to a WebSocket and to the requests of an app
   server, and the scopes that are refused.
+- `internal/server/rotate_test.go`: which secrets of a key work after a rotate
+  and until when, the rotates that are refused, and that open sockets and signed
+  tokens outlive one.
 - `internal/server/audit_test.go`: the log lines for admin events, and that
   they hold no secret or token.
 - `internal/server/upgrade_test.go`: key check, trusted proxies and

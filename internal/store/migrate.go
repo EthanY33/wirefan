@@ -91,6 +91,19 @@ var migrations = []migration{
 			return err
 		},
 	},
+	{
+		version: 3,
+		name:    "keys.secret_hash_prev and prev_expires_at: the secret before a rotate",
+		apply: func(tx execer) error {
+			// Both are NULL for a key with one secret. The time is in Unix
+			// milliseconds, like created_at.
+			_, err := tx.Exec(`
+ALTER TABLE keys ADD COLUMN secret_hash_prev TEXT;
+ALTER TABLE keys ADD COLUMN prev_expires_at INTEGER;
+`)
+			return err
+		},
+	},
 }
 
 // keyColumn is one column's shape as reported by PRAGMA table_info: name

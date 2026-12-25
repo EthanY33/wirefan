@@ -166,6 +166,9 @@ func testUpgrade(t *testing.T, path, id, secretHash string) {
 	if got.Scopes != nil {
 		t.Fatalf("Scopes = %+v, want nil", got.Scopes)
 	}
+	if got.PrevSecretHash != "" || got.PrevExpiresAt != nil {
+		t.Fatalf("previous secret = %q until %v, want none", got.PrevSecretHash, got.PrevExpiresAt)
+	}
 
 	// New writes must work alongside the adopted rows.
 	if _, err := s.CreateKey(context.Background(), "post-upgrade", "h2"); err != nil {

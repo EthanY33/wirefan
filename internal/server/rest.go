@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -35,6 +36,13 @@ const maxAdminBodyBytes = 1 << 16
 // maxScopePrefixes caps the channel_prefixes of a key, because every subscribe
 // and publish on the key is compared with all of them.
 const maxScopePrefixes = 32
+
+// The old secret of a key works for this long after a rotate. The default gives
+// the operator a day to hand the new one to the app server.
+const (
+	defaultRotateGrace = 24 * time.Hour
+	maxRotateGrace     = 720 * time.Hour
+)
 
 // RestDeps bundles dependencies for the REST endpoints. Registry, Fanout,
 // RateLimit, Limits and Draining are for /v1/publish; the fields mirror
@@ -63,7 +71,7 @@ func NewRestHandler(deps RestDeps) *RestHandler {
 }
 
 // keyView is the public projection of store.Key returned by GET /v1/keys.
-// Crucially it omits SecretHash. The hash is unsalted SHA-256 over a
+// Crucially it omits both secret hashes. A hash is unsalted SHA-256 over a
 // 256-bit random secret, which is the right construction here: the input
 // is full-entropy random rather than a human password, so there is nothing
 // for a dictionary attack to exploit. The hash is still server-internal
@@ -73,11 +81,15 @@ type keyView struct {
 	Name      string       `json:"name"`
 	Scopes    *auth.Scopes `json:"scopes,omitempty"` // absent for a key with full access
 	CreatedAt time.Time    `json:"created_at"`
+	PrevUntil *time.Time   `json:"previous_valid_until,omitempty"` // absent unless the key has two secrets
 	RevokedAt *time.Time   `json:"revoked_at,omitempty"`
 }
 
 func toKeyView(k store.Key) keyView {
-	return keyView{ID: k.ID, Name: k.Name, Scopes: k.Scopes, CreatedAt: k.CreatedAt, RevokedAt: k.RevokedAt}
+	return keyView{
+		ID: k.ID, Name: k.Name, Scopes: k.Scopes,
+		CreatedAt: k.CreatedAt, PrevUntil: previousValidUntil(k), RevokedAt: k.RevokedAt,
+	}
 }
 
 // Register mounts both public and admin endpoints on a single mux. Kept
@@ -102,6 +114,7 @@ func (h *RestHandler) RegisterAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/keys", h.requireAdmin(h.create))
 	mux.HandleFunc("GET /v1/keys", h.requireAdmin(h.list))
 	mux.HandleFunc("DELETE /v1/keys/{id}", h.requireAdmin(h.revoke))
+	mux.HandleFunc("POST /v1/keys/{id}/rotate", h.requireAdmin(h.rotate))
 }
 
 func (h *RestHandler) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
@@ -252,6 +265,88 @@ func (h *RestHandler) revoke(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// rotate gives a key a new secret. Only the app server has to know: browsers
+// connect with the id, which stays, and no socket is closed.
+func (h *RestHandler) rotate(w http.ResponseWriter, r *http.Request) {
+	grace, err := rotateGrace(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	// POST /v1/keys takes its options in the body, so that is where a grace can
+	// end up by mistake. It must not get the default there either.
+	if _, err := io.ReadFull(r.Body, make([]byte, 1)); !errors.Is(err, io.EOF) {
+		http.Error(w, "bad request: a rotate takes no body: put grace in the query, as ?grace=<duration>", http.StatusBadRequest)
+		return
+	}
+	secret, err := auth.GenerateSecret()
+	if err != nil {
+		slog.Error("rest: generate secret", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	var prevUntil *time.Time
+	if grace > 0 {
+		t := time.Now().Add(grace).UTC().Truncate(time.Millisecond) // all that SQLite keeps
+		prevUntil = &t
+	}
+	k, err := h.deps.Store.RotateSecret(r.Context(), r.PathValue("id"), auth.HashSecret(secret), prevUntil)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, store.ErrKeyRevoked) {
+		http.Error(w, "key is revoked", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		slog.Error("rest: rotate key", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	audit(r, slog.LevelInfo, "key.rotate", "key_id", k.ID, "grace", grace.String())
+	writeJSON(w, http.StatusCreated, struct {
+		ID        string     `json:"id"`
+		Name      string     `json:"name"`
+		Secret    string     `json:"secret"`
+		PrevUntil *time.Time `json:"previous_valid_until,omitempty"`
+	}{k.ID, k.Name, secret, k.PrevExpiresAt})
+}
+
+// rotateGrace reads the query of a rotate. It refuses everything but one good
+// grace, because somebody who wants a leaked secret gone at once must not get
+// the default for a typo.
+func rotateGrace(rawQuery string) (time.Duration, error) {
+	query, err := url.ParseQuery(rawQuery)
+	if err == nil && len(query) == 0 {
+		return defaultRotateGrace, nil
+	}
+	if values := query["grace"]; err == nil && len(query) == 1 && len(values) == 1 {
+		if grace, err := time.ParseDuration(values[0]); err == nil && grace >= 0 && grace <= maxRotateGrace {
+			return grace, nil
+		}
+	}
+	return 0, errors.New("the only parameter is grace, a duration from 0 to 720h such as 30m")
+}
+
+// previousValidUntil says until when the secret from before the last rotate
+// works. It is nil if that secret does not work now.
+func previousValidUntil(k store.Key) *time.Time {
+	if k.RevokedAt != nil || k.PrevExpiresAt == nil || !time.Now().Before(*k.PrevExpiresAt) {
+		return nil
+	}
+	return k.PrevExpiresAt
+}
+
+// checkSecret reports whether secret is one that works for k now.
+func checkSecret(k store.Key, secret string) bool {
+	if k.RevokedAt != nil {
+		return false
+	}
+	return auth.VerifySecret(secret, k.SecretHash) ||
+		previousValidUntil(k) != nil && auth.VerifySecret(secret, k.PrevSecretHash)
+}
+
 // authKey returns the API key whose id and secret r carries in its Authorization
 // header. If it returns false, it has answered r.
 func (h *RestHandler) authKey(w http.ResponseWriter, r *http.Request) (store.Key, bool) {
@@ -272,7 +367,7 @@ func (h *RestHandler) authKey(w http.ResponseWriter, r *http.Request) (store.Key
 		http.Error(w, "key store unavailable", http.StatusServiceUnavailable)
 		return store.Key{}, false
 	}
-	if err != nil || k.RevokedAt != nil || !auth.VerifySecret(parts[1], k.SecretHash) {
+	if err != nil || !checkSecret(k, parts[1]) {
 		http.Error(w, "bad credentials", http.StatusUnauthorized)
 		return store.Key{}, false
 	}

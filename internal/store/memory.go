@@ -60,6 +60,25 @@ func (m *memoryStore) RevokeKey(_ context.Context, id string) error {
 	return nil
 }
 
+func (m *memoryStore) RotateSecret(_ context.Context, id, newHash string, prevUntil *time.Time) (Key, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[id]
+	if !ok {
+		return Key{}, ErrKeyNotFound
+	}
+	if k.RevokedAt != nil {
+		return Key{}, ErrKeyRevoked
+	}
+	k.PrevSecretHash, k.PrevExpiresAt = "", nil
+	if prevUntil != nil {
+		k.PrevSecretHash, k.PrevExpiresAt = k.SecretHash, prevUntil
+	}
+	k.SecretHash = newHash
+	m.keys[id] = k
+	return k, nil
+}
+
 func (m *memoryStore) Probe(context.Context) error { return nil }
 
 func (m *memoryStore) Close() error { return nil }
