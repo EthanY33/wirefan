@@ -183,9 +183,9 @@ exactly what that covers.
   `clients/js/README.md` shows it in a Next.js app and says how to call it
   from Express.
 - `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
-  that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
-  "Idle connections"; no result is published yet. The raw files of every run
-  now name the server build they tested.
+  that an idle connection costs: about 53 KB of memory. `docs/BENCHMARKS.md`
+  has the figures and the commands under "Idle connections". The raw files of
+  every run now name the server build they tested.
 
 ### Changed
 

@@ -236,7 +236,20 @@ Raw protobuf profiles: [`results/per-conn-sync-map-c500-cpu.pb.gz`](../results/p
 
 ## Idle connections
 
-No result is published yet. This section says how to measure one.
+An open connection that sends nothing takes about 53 KB of memory, with
+1,000 connections as with 10,000.
+
+| Connections | Memory of the server (RSS) | RSS per connection | Heap in use per connection | Stack in use per connection | Goroutines per connection | Raw file |
+|---|---|---|---|---|---|---|
+| 1,000 | 66 MB | 53,215 bytes | 28,885 bytes | 28,738 bytes | 3 | [`per-conn-sync-map-c1000-idle-rep1.txt`](../results/per-conn-sync-map-c1000-idle-rep1.txt) |
+| 5,000 | 275 MB | 52,429 bytes | 29,611 bytes | 28,705 bytes | 3 | [`per-conn-sync-map-c5000-idle-rep1.txt`](../results/per-conn-sync-map-c5000-idle-rep1.txt) |
+| 10,000 | 549 MB | 53,565 bytes | 31,036 bytes | 28,701 bytes | 3 | [`per-conn-sync-map-c10000-idle-rep1.txt`](../results/per-conn-sync-map-c10000-idle-rep1.txt) |
+
+Measured on 2026-12-25 on a GitHub-hosted runner (Ubuntu 24.04, 4 vCPUs, 16 GB
+of memory, Docker 28.0.4), one run per row, with the server container capped
+at one CPU and 1 GB of memory (`docker run --cpus=1 --memory=1g`). This is
+newer than the build in the Environment table above: each raw file names its
+own.
 
 With `PUBLISHERS=0`, `scripts/bench.sh` measures what an open connection
 costs in memory instead of throughput. Every connection subscribes to a
