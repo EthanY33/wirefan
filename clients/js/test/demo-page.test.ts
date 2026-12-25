@@ -188,6 +188,23 @@ describe.skipIf(!enabled)("demo page in Chrome", { timeout: 180_000 }, () => {
       await shows(second, "#overlayTitle", "Too many connections from your network");
     });
 
+    it("still names the connection cap after it has given up", async () => {
+      const { id } = await capped.createKey("capped for good");
+      await isLive(await visit(id, capped));
+      const second = await visit(id, capped);
+      // Its retries take about 50 s. Load it again with a clock that can be moved on.
+      await second.clock.install();
+      await second.reload();
+      await shows(second, "#overlayTitle", "Too many connections from your network");
+      await second.clock.runFor("03:00");
+      await shows(second, "#statusText", "Offline");
+      const text = (selector: string) => second.locator(selector).textContent();
+      expect(await text("#eyebrowText")).toBe("Offline: too many connections");
+      expect(await text("#overlayTitle")).toBe("Too many connections from your network");
+      expect(await text("#overlayBody")).toContain("Close a few demo tabs");
+      expect(await text("#hint")).toContain("takes no more connections from your network");
+    });
+
     it("lets a page on another origin find out that its key is refused", async () => {
       const page = await visit();
       // The library with its own defaults, as an app would use it. This is a

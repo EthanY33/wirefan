@@ -338,6 +338,7 @@ async function connect(key) {
   statsState = 'waiting';
   clearTimeout(statsRetryTimer);
   let everConnected = false;
+  let lastHint; // why the server refused the last dials, when it said so
   const c = new WirefanClient({
     url: location.origin,
     key,
@@ -403,6 +404,7 @@ async function connect(key) {
   });
   c.on('reconnecting', ({ attempt, delayMs, hint }) => {
     if (client !== c) return;
+    lastHint = hint;
     if (everConnected) setConnState('reconnecting', { attempt, delayMs });
     else setConnState('connecting', { phase: 'dial', attempt, hint });
   });
@@ -424,7 +426,7 @@ async function connect(key) {
     client = null;
     resetSession();
     if (reason === 'key-revoked' || reason === 'auth-failed') setConnState('badkey');
-    else setConnState(reason === 'exhausted' ? 'closed' : 'idle');
+    else setConnState(reason === 'exhausted' ? 'closed' : 'idle', { hint: lastHint });
   });
 
   try {
@@ -640,7 +642,7 @@ function renderChrome() {
   let tone = 'live';
   if (!activeKey) { text = 'Offline: no key in this link'; tone = 'off'; }
   else if (connState === 'badkey') { text = 'Offline: key not accepted'; tone = 'off'; }
-  else if (connState === 'closed') { text = 'Offline: server not answering'; tone = 'off'; }
+  else if (connState === 'closed') { text = capped() ? 'Offline: too many connections' : 'Offline: server not answering'; tone = 'off'; }
   else if (connState === 'error') { text = 'Offline: could not join'; tone = 'off'; }
   else if (connState === 'idle') { text = userClosed ? 'Offline: disconnected' : 'Offline'; tone = 'off'; }
   else if (connState === 'reconnecting') { text = 'Connection lost: reconnecting'; tone = 'wait'; }
@@ -744,6 +746,10 @@ function renderOverlay() {
       tone = 'err';
       title = 'Could not reach the server';
       body = `Gave up after ${MAX_ATTEMPTS} attempts. The server may be restarting.`;
+      if (capped()) {
+        title = 'Too many connections from your network';
+        body = `Gave up after ${MAX_ATTEMPTS} attempts. The server caps open connections per address. Close a few demo tabs, then try again.`;
+      }
       actions = [overlayButton('Try again', () => connect(activeKey), 'primary')];
       break;
     case 'error':
@@ -787,6 +793,12 @@ function renderOverlay() {
 // answered this tab yet.
 function serverSilent() {
   return connState === 'connecting' && !!connDetail && connDetail.phase === 'dial';
+}
+
+// The server did answer, and said that this address has too many connections
+// open.
+function capped() {
+  return !!connDetail && connDetail.hint === 'ip-cap';
 }
 
 function othersCount() {
@@ -845,7 +857,9 @@ function renderHint() {
   } else if (connState === 'badkey') {
     text = "Nothing is connected: the server refused this link's key.";
   } else if (connState === 'closed') {
-    text = 'The server stopped answering, so this tab gave up. Try again to reconnect and send pulses.';
+    text = capped()
+      ? 'The server takes no more connections from your network, so this tab gave up. Try again once a few demo tabs are closed.'
+      : 'The server stopped answering, so this tab gave up. Try again to reconnect and send pulses.';
   } else if (connState === 'error') {
     text = `This tab could not join ${ch}. Try again to rejoin and send pulses.`;
   } else {
