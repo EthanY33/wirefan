@@ -169,7 +169,6 @@ function node(tag, cls, text) {
 }
 function plural(n, word) { return `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`; }
 function describe(e) {
-  if (e instanceof WirefanError) return e.code ? `${e.code}: ${e.message}` : e.message;
   return String((e && e.message) || e);
 }
 const ms = (v) => Math.max(1, Math.round(v));

@@ -321,6 +321,9 @@ exactly what that covers.
   most 2 ahead of the server's connection count, and rescans peers at most
   twice per frame. The first pulse from a new sender is still drawn from its
   place in the diagram.
+- The demo page printed the code of a server error twice, as in
+  `LIMIT_SUBSCRIBERS: LIMIT_SUBSCRIBERS: max subscribers per channel`. It now
+  prints it once.
 - The load generator (`cmd/loadtest`) could lose latency samples in a large
   run without saying so, and it skipped the publishes that came due while a
   write was blocked. It now counts every sample, and it sends those publishes
