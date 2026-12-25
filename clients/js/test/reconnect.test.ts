@@ -1399,6 +1399,122 @@ describe("resubscribe failures", () => {
     c.close();
   });
 
+  /**
+   * A client whose app let go of a channel and took it again before the
+   * resubscribe was answered, as a UI does that rebuilds its subscriptions on a
+   * reconnect. Three frames are on the wire, and the server answers them in
+   * that order.
+   */
+  async function retakenChannel() {
+    const h = new FakeWSHarness();
+    // The second connection answers nothing on its own; the test does.
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`, { ackSubscribes: i !== 1 });
+    const c = makeClient(h);
+    await c.connect();
+    const first = await c.subscribe("demo", () => {});
+    h.sockets[0]!.serverClose(1006, "blip");
+    await until(
+      () => h.sockets.length === 2 && subscribesOn(h, 1).length === 1,
+      "resubscribe frame on the second connection",
+    );
+    const got: unknown[] = [];
+    const unsub = first.unsubscribe();
+    const second = c.subscribe("demo", (ev) => got.push(ev.data)).then(
+      (s) => s,
+      (e: unknown) => e,
+    );
+    const ws = h.sockets[1]!;
+    expect(ws.sentFrames().map((f) => f.type)).toEqual(["subscribe", "unsubscribe", "subscribe"]);
+    return { h, c, ws, got, unsub, second };
+  }
+
+  it.each(["RATE_LIMITED", "RATE_LIMITED_CONN", "SUBSCRIBE_FAILED", "LIMIT_CHANNELS"])(
+    "does not take the ack of a resubscribe for the answer to a later subscribe() that %s refuses",
+    async (code) => {
+      const { h, c, ws, got, unsub, second } = await retakenChannel();
+      ws.serverSend({ type: "subscribed", channel: "demo" });
+      ws.serverSend({ type: "unsubscribed", channel: "demo" });
+      ws.serverSend({ type: "error", code, message: "no", op: "subscribe", channel: "demo" });
+      await unsub;
+      expect(await second).toMatchObject({ name: "WirefanError", code });
+
+      // The server holds nothing now, so the next call has to ask it.
+      const third = c.subscribe("demo", (ev) => got.push(ev.data));
+      expect(subscribesOn(h, 1)).toHaveLength(3);
+      ws.serverSend({ type: "subscribed", channel: "demo" });
+      expect((await third).active).toBe(true);
+      ws.serverSend({ type: "event", channel: "demo", data: "hi", id: "e" });
+      expect(got).toEqual(["hi"]);
+      c.close();
+    },
+  );
+
+  it("does not take the refusal of a resubscribe for the answer to a later subscribe() either", async () => {
+    const { c, ws, got, unsub, second } = await retakenChannel();
+    // The channel was full, and then somebody left it.
+    ws.serverSend({ type: "error", code: "LIMIT_SUBSCRIBERS", message: "no", op: "subscribe", channel: "demo" });
+    ws.serverSend({ type: "unsubscribed", channel: "demo" });
+    ws.serverSend({ type: "subscribed", channel: "demo" });
+    await unsub;
+    expect(await second).toMatchObject({ active: true });
+    ws.serverSend({ type: "event", channel: "demo", data: "hi", id: "e" });
+    expect(got).toEqual(["hi"]);
+    expect(ws.sentFrames()).toHaveLength(3); // the client undid nothing
+    c.close();
+  });
+
+  /** Every authorize() call after the first `answered` ones waits for the test. */
+  function heldAuthorize(answered: number) {
+    const held: { resolve: (token: string) => void; reject: (err: Error) => void }[] = [];
+    let calls = 0;
+    const authorize = (): Promise<string> | string =>
+      ++calls <= answered
+        ? `tok-${calls}`
+        : new Promise<string>((resolve, reject) => held.push({ resolve, reject }));
+    return { authorize, held };
+  }
+
+  it.each(["AUTH_FAILED", "LIMIT_SUBSCRIBERS"])(
+    "leaves a later subscribe() alone when %s answers a resubscribe that went out after the unsubscribe",
+    async (code) => {
+      const h = new FakeWSHarness();
+      // The second connection answers nothing on its own; the test does.
+      h.onDial = (ws, i) => autoAccept(ws, `SID${i}`, { ackSubscribes: i !== 1 });
+      const { authorize, held } = heldAuthorize(1);
+      const c = makeClient(h, { authorize });
+      await c.connect();
+      const first = await c.subscribe("private-room");
+      h.sockets[0]!.serverClose(1006, "blip");
+      await until(() => held.length === 1, "authorize for the resubscribe");
+
+      // The app lets go of the channel and takes it again while that token is
+      // on its way, so no unsubscribe is behind the resubscribe on the wire.
+      const unsub = first.unsubscribe();
+      const got: unknown[] = [];
+      const second = c.subscribe("private-room", (ev) => got.push(ev.data));
+      held[0]!.resolve("tok-old");
+      await until(() => subscribesOn(h, 1).length === 1, "the resubscribe");
+      held[1]!.resolve("tok-new");
+      await until(() => subscribesOn(h, 1).length === 2, "the later subscribe");
+      const ws = h.sockets[1]!;
+      expect(ws.sentFrames()).toEqual([
+        { type: "unsubscribe", channel: "private-room" },
+        { type: "subscribe", channel: "private-room", token: "tok-old" },
+        { type: "subscribe", channel: "private-room", token: "tok-new" },
+      ]);
+
+      ws.serverSend({ type: "unsubscribed", channel: "private-room" });
+      ws.serverSend({ type: "error", code, message: "no", op: "subscribe", channel: "private-room" });
+      ws.serverSend({ type: "subscribed", channel: "private-room" });
+      await unsub;
+      expect(await second).toMatchObject({ active: true });
+      ws.serverSend({ type: "event", channel: "private-room", data: "hi", id: "e" });
+      expect(got).toEqual(["hi"]);
+      expect(ws.sentFrames()).toHaveLength(3); // the client undid nothing
+      c.close();
+    },
+  );
+
   it("restores the other channels while one authorize() hangs, then times it out and retries it", async () => {
     const h = new FakeWSHarness();
     h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);

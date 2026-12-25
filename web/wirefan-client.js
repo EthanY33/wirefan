@@ -692,8 +692,11 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
         // Transient refusals leave the record to the awaiting caller:
         // subscribe() forgets a channel nobody else holds, while a resubscribe
         // keeps it and retries (#resubscribe).
+        // Drop only the record this subscribe was sent for. If the app has since
+        // let go of the channel and taken it again, the record there now has a
+        // subscribe of its own, and the answer to that one decides.
         const rec = __classPrivateFieldGet(this, _WirefanClient_channels, "f").get(op.channel);
-        if (rec && !rec.confirmed) {
+        if (rec && rec === op.rec && !rec.confirmed) {
             __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_cancelRetry).call(this, rec);
             __classPrivateFieldGet(this, _WirefanClient_channels, "f").delete(op.channel);
             rec.refusal = err;
@@ -735,7 +738,10 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
     if (kind === "subscribe") {
         const rec = __classPrivateFieldGet(this, _WirefanClient_channels, "f").get(channel);
         if (rec) {
-            rec.confirmed = true;
+            // With an unsubscribe on its way, this record belongs to a later
+            // subscribe(), and the answer to that one is still to come.
+            if (!undoneLater)
+                rec.confirmed = true;
         }
         else if (!undoneLater) {
             // Nobody wants this channel any more (the subscribe timed out or was
@@ -979,7 +985,7 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
     if (rec.confirmed)
         return Promise.resolve();
     if (!rec.inflight) {
-        const attempt = __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendSubscribe).call(this, channel).finally(() => {
+        const attempt = __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendSubscribe).call(this, channel, rec).finally(() => {
             // Only clear our own attempt: #onDrop may already have nulled the
             // slot and a post-reconnect resubscribe may have installed a new one.
             const cur = __classPrivateFieldGet(this, _WirefanClient_channels, "f").get(channel);
@@ -989,7 +995,7 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
         rec.inflight = attempt;
     }
     return rec.inflight;
-}, _WirefanClient_sendSubscribe = async function _WirefanClient_sendSubscribe(channel) {
+}, _WirefanClient_sendSubscribe = async function _WirefanClient_sendSubscribe(channel, rec) {
     const frame = {
         type: "subscribe",
         channel,
@@ -1009,7 +1015,7 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
             throw new ConnectionClosedError("connection dropped while authorizing");
         }
     }
-    await __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendOp).call(this, "subscribe", channel, frame);
+    await __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendOp).call(this, "subscribe", channel, frame, rec);
 }, _WirefanClient_authorizeBounded = function _WirefanClient_authorizeBounded(ctx, epoch) {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -1025,7 +1031,7 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
             .then(resolve, reject)
             .finally(() => clearTimeout(timer));
     });
-}, _WirefanClient_sendOp = function _WirefanClient_sendOp(kind, channel, frame) {
+}, _WirefanClient_sendOp = function _WirefanClient_sendOp(kind, channel, frame, rec = null) {
     return new Promise((resolve, reject) => {
         const ws = __classPrivateFieldGet(this, _WirefanClient_ws, "f");
         if (!ws || ws.readyState !== WS_OPEN) {
@@ -1035,6 +1041,7 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
         const op = {
             kind,
             channel,
+            rec,
             resolve,
             reject,
             timer: setTimeout(() => {

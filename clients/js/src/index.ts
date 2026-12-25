@@ -386,6 +386,8 @@ export interface Subscription {
 interface PendingOp {
   kind: "subscribe" | "unsubscribe";
   channel: string;
+  /** The record that a subscribe was sent for. Null for an unsubscribe. */
+  rec: ChannelRecord | null;
   resolve: () => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -901,8 +903,11 @@ export class WirefanClient {
       // Transient refusals leave the record to the awaiting caller:
       // subscribe() forgets a channel nobody else holds, while a resubscribe
       // keeps it and retries (#resubscribe).
+      // Drop only the record this subscribe was sent for. If the app has since
+      // let go of the channel and taken it again, the record there now has a
+      // subscribe of its own, and the answer to that one decides.
       const rec = this.#channels.get(op.channel);
-      if (rec && !rec.confirmed) {
+      if (rec && rec === op.rec && !rec.confirmed) {
         this.#cancelRetry(rec);
         this.#channels.delete(op.channel);
         rec.refusal = err;
@@ -951,7 +956,9 @@ export class WirefanClient {
     if (kind === "subscribe") {
       const rec = this.#channels.get(channel);
       if (rec) {
-        rec.confirmed = true;
+        // With an unsubscribe on its way, this record belongs to a later
+        // subscribe(), and the answer to that one is still to come.
+        if (!undoneLater) rec.confirmed = true;
       } else if (!undoneLater) {
         // Nobody wants this channel any more (the subscribe timed out or was
         // abandoned before its ack landed), but the server now holds it and
@@ -1420,7 +1427,7 @@ export class WirefanClient {
   #ensureSubscribed(channel: string, rec: ChannelRecord): Promise<void> {
     if (rec.confirmed) return Promise.resolve();
     if (!rec.inflight) {
-      const attempt: Promise<void> = this.#sendSubscribe(channel).finally(() => {
+      const attempt: Promise<void> = this.#sendSubscribe(channel, rec).finally(() => {
         // Only clear our own attempt: #onDrop may already have nulled the
         // slot and a post-reconnect resubscribe may have installed a new one.
         const cur = this.#channels.get(channel);
@@ -1431,7 +1438,7 @@ export class WirefanClient {
     return rec.inflight;
   }
 
-  async #sendSubscribe(channel: string): Promise<void> {
+  async #sendSubscribe(channel: string, rec: ChannelRecord): Promise<void> {
     const frame: { type: "subscribe"; channel: string; token?: string } = {
       type: "subscribe",
       channel,
@@ -1450,7 +1457,7 @@ export class WirefanClient {
         throw new ConnectionClosedError("connection dropped while authorizing");
       }
     }
-    await this.#sendOp("subscribe", channel, frame);
+    await this.#sendOp("subscribe", channel, frame, rec);
   }
 
   /**
@@ -1482,6 +1489,7 @@ export class WirefanClient {
     kind: PendingOp["kind"],
     channel: string,
     frame: object,
+    rec: ChannelRecord | null = null,
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const ws = this.#ws;
@@ -1492,6 +1500,7 @@ export class WirefanClient {
       const op: PendingOp = {
         kind,
         channel,
+        rec,
         resolve,
         reject,
         timer: setTimeout(() => {

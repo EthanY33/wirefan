@@ -278,6 +278,14 @@ exactly what that covers.
 - JavaScript client: after a reconnect, one `authorize()` call that never
   settled kept every later channel from resubscribing, with no error and no
   retry. Channels are now restored side by side.
+- JavaScript client: after a reconnect, a channel could stay silent although
+  its handle was active. This happened when the app unsubscribed from it and
+  subscribed again before the resubscribe was answered, and the server refused
+  that last subscribe for the moment, for example with `RATE_LIMITED`. Every
+  later `subscribe()` to the channel then returned an active handle that got
+  nothing until the next reconnect. The client now asks the server again. In the
+  same situation, a resubscribe that is refused for good no longer ends the new
+  subscription with it.
 - JavaScript client with the `ws` package as `webSocket`: calling `close()`
   while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
   ended the whole Node process with an unhandled `error` event. The client
