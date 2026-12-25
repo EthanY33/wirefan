@@ -211,6 +211,9 @@ export class WirefanClient {
          * When that timer is due, and when the last dial started. Both are read
          * from performance.now(), the clock timers run on: Date.now() moves on while
          * a laptop sleeps, and would call a retry overdue that is still seconds away.
+         * The one exception is the back/forward cache. Firefox and Safari stop the
+         * timers of a page there, but not this clock, so a page that comes back
+         * cannot go by #retryAt.
          */
         _WirefanClient_retryAt.set(this, 0);
         _WirefanClient_dialedAt.set(this, 0);
@@ -252,7 +255,8 @@ export class WirefanClient {
             __classPrivateFieldSet(this, _WirefanClient_attempt, 1, "f");
             const now = performance.now();
             const delayMs = Math.max(__classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_backoffDelay).call(this, __classPrivateFieldGet(this, _WirefanClient_attempt, "f")), Math.ceil(__classPrivateFieldGet(this, _WirefanClient_dialedAt, "f") + MIN_REDIAL_MS - now));
-            if (now + delayMs < __classPrivateFieldGet(this, _WirefanClient_retryAt, "f"))
+            // A page that was cached does not know how much of its wait is left.
+            if (ev.type === "pageshow" || now + delayMs < __classPrivateFieldGet(this, _WirefanClient_retryAt, "f"))
                 __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_retryIn).call(this, delayMs);
         });
         if (!options.url)
