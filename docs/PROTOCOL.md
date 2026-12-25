@@ -65,7 +65,8 @@ can send the same request as a plain GET and read the answer. The 401, 429
 and 503 replies in this table carry `Access-Control-Allow-Origin: *`, so
 that also works for a page on another origin. The replies of checks 3 and
 4 do not. `invalid key` is final for that key; retry after any other
-answer, with backoff.
+answer, with backoff. Servers up to 1.0.2 also answer `invalid key` while
+they cannot read the key store, so from those it is not always final.
 
 For the 429 check the source IP is the TCP peer address or, when the peer
 is listed in `WIREFAN_TRUSTED_PROXIES`, the rightmost `X-Forwarded-For`
