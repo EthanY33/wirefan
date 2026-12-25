@@ -1,0 +1,50 @@
+# Throwaway: measures the memory of idle connections for docs/BENCHMARKS.md on
+# a GitHub runner. It lives on this branch only and never reaches main.
+name: idle-memory
+on:
+  push:
+    branches: [trial/all]
+permissions:
+  contents: read
+concurrency:
+  group: idle-memory
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Go back to the commit under test
+        run: |
+          git checkout --detach HEAD~1
+          git describe --tags --always --dirty
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: The machine
+        run: |
+          uname -a
+          nproc
+          free -m
+          ulimit -n
+          docker version --format '{{.Server.Version}}'
+          docker run --rm --entrypoint "" alpine sh -c 'ulimit -n'
+          sysctl net.ipv4.ip_local_port_range
+      - run: go build -o bin/loadtest ./cmd/loadtest
+      - run: docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
+      - name: The commands from docs/BENCHMARKS.md
+        run: |
+          grep '^PUBLISHERS=0 ' docs/BENCHMARKS.md > "$RUNNER_TEMP/idle.sh"
+          test "$(wc -l < "$RUNNER_TEMP/idle.sh")" = 3
+          bash -ex "$RUNNER_TEMP/idle.sh"
+      - if: always()
+        run: grep -H -e '^MEMORY' -e '^IDLE_PER_CONN' -e '^# server' results/*-idle-rep1.txt || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: idle-memory
+          path: results/*-idle-rep1.txt
+          if-no-files-found: error
