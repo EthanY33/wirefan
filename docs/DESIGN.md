@@ -662,8 +662,8 @@ wirefan's only persistent state is API keys.
 
 - **SQLite (default, `--store=sqlite`).** Single file at `--db-path`
   (default `<state-dir>/wirefan.db`), WAL journal, 5 s busy timeout.
-  Zero ops. Back it up with SQLite's online backup
-  (`sqlite3 wirefan.db ".backup <dest>"`, DEPLOY.md §8), not `cp`: in
+  Zero ops. Back it up with `wirefan db backup` (DEPLOY.md §8, and
+  "Backup and check" below), not `cp`: in
   WAL mode recent commits can still be in `wirefan.db-wal`, which a
   copy of the main file misses. The `mattn/go-sqlite3` driver is the
   only cgo dep; it's stable and well-known. The cgo cost is paid at
@@ -744,6 +744,26 @@ The list currently contains only the baseline migration, because no
 post-v0.2.0 schema change has been needed yet. The runner's multi-step
 ordering, crash rollback, and resume behavior are covered by tests in
 `internal/store/migrate_test.go`.
+
+### Backup and check
+
+`wirefan db backup` and `wirefan db check` (`internal/store/maintenance.go`)
+do what operators needed the `sqlite3` tool for. They also work in the
+Docker image, which has no shell.
+
+- **The copy is made with `VACUUM INTO`** over the read-only connection
+  described above. It is one snapshot of the database, including commits
+  that are still in the `-wal`, and the server can keep writing meanwhile.
+- **wirefan creates the destination, not SQLite.** It has to be a new file,
+  and only its owner can read it. `VACUUM INTO` by itself fills an existing
+  file if it is empty, and makes a new one that other users can read.
+- **A copy that was not checked is not kept.** After it is synced to disk it
+  has to pass what `db check` does: the server's own schema check, `PRAGMA
+  integrity_check` and a count of the keys. If any step fails, the file is
+  deleted.
+- **There is no `db restore`.** Stopping the service, copying the file and
+  starting it again works (DEPLOY.md §8), and a command would first have to
+  tell for certain that no running server still has the database open.
 
 ---
 

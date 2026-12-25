@@ -57,8 +57,11 @@ release, with a published schedule for retiring `v1`.
   `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
   `WIREFAN_KEY_IP_BURST`.
 - Their default values.
+- The commands `wirefan db backup [--db-path FILE] DEST` and
+  `wirefan db check FILE`: their names, their arguments and their exit
+  status, which is 0 if they did what was asked and 1 if not.
 
-Minor releases may add flags and variables.
+Minor releases may add commands, flags and variables.
 
 ### Prometheus metrics
 
@@ -82,7 +85,7 @@ Minor releases may add flags and variables.
 
 - Go packages under `internal/`. They cannot be imported from outside the
   module and change freely.
-- Log line wording and structure.
+- Log line wording and structure, and the wording of what commands print.
 - Performance characteristics. Numbers in
   [`BENCHMARKS.md`](BENCHMARKS.md) describe one measured setup.
 - The embedded demo page served at `/`.

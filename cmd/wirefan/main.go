@@ -68,12 +68,31 @@ type appConfig struct {
 	showVersion bool        // --version: print versionLine and exit
 }
 
+// commandHelp follows the server's flags in what --help prints.
+const commandHelp = `
+Commands, each with its own --help:
+  wirefan db    back up or check the key database
+`
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	// Only a first argument that is exactly the name of a command runs one.
+	// Every other command line goes to the server's flags.
+	//
+	// A command ignores SIGPIPE. Otherwise Go ends it as soon as it writes to a
+	// pipe that nobody reads any more, before it can say what it did not print.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "db":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(dbCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		}
+	}
 	cfg, err := parseFlags(os.Args[1:])
 	if errors.Is(err, flag.ErrHelp) {
-		// The flag package already printed usage; asking for help is not a failure.
+		// The flag package already printed the flags; asking for help is not a failure.
+		fmt.Fprint(os.Stderr, commandHelp)
 		return
 	}
 	if err != nil {
@@ -129,11 +148,7 @@ func openStore(cfg appConfig) (store.Store, error) {
 	case "sqlite":
 		p := cfg.dbPath
 		if p == "" {
-			dir, err := ensureStateDir()
-			if err != nil {
-				return nil, err
-			}
-			p = filepath.Join(dir, "wirefan.db")
+			p = defaultDBPath()
 		}
 		abs, err := filepath.Abs(p)
 		if err != nil {
@@ -336,14 +351,24 @@ func resolveAdminToken() (string, error) {
 	return t, nil
 }
 
-// ensureStateDir resolves the state directory ($WIREFAN_STATE_DIR, falling
-// back to ./var) and creates it with 0700 so only the service user can read
-// the admin token and key database it will contain.
-func ensureStateDir() (string, error) {
-	dir := os.Getenv("WIREFAN_STATE_DIR")
-	if dir == "" {
-		dir = "var"
+// stateDirPath is the state directory: $WIREFAN_STATE_DIR, falling back to
+// ./var. It may not exist yet.
+func stateDirPath() string {
+	if dir := os.Getenv("WIREFAN_STATE_DIR"); dir != "" {
+		return dir
 	}
+	return "var"
+}
+
+// defaultDBPath is the key database when --db-path does not name one.
+func defaultDBPath() string {
+	return filepath.Join(stateDirPath(), "wirefan.db")
+}
+
+// ensureStateDir creates the state directory with 0700 so only the service
+// user can read the admin token and key database it will contain.
+func ensureStateDir() (string, error) {
+	dir := stateDirPath()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}

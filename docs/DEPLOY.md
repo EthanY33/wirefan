@@ -413,13 +413,22 @@ By default, every start also logs it:
 ### Manual rollback
 
 If a problem surfaces after a green health check, first find out whether
-the upgrade migrated the database schema (needs
-`sudo apt-get install -y sqlite3`):
+the upgrade migrated the database schema. Compare the `schema version`
+line of the current database with that of the snapshot:
 
 ```bash
-sudo sqlite3 /var/lib/wirefan/wirefan.db 'PRAGMA user_version'
-sudo sqlite3 /var/lib/wirefan/wirefan.db.prev 'PRAGMA user_version'
+sudo /usr/local/bin/wirefan db check /var/lib/wirefan/wirefan.db
+sudo /usr/local/bin/wirefan db check /var/lib/wirefan/wirefan.db.prev
 ```
+
+(v1.0.0 to v1.0.2 do not have this command, but they all use the same
+schema version.)
+
+If there is a `wirefan.db-wal.prev` too, the database was not closed cleanly
+before the upgrade, for example because wirefan was killed, and part of the
+snapshot is in that file. The second command does not read it, and may even
+say that there is no `keys` table. Copy the two files to `/root/old.db` and
+`/root/old.db-wal`, and check `/root/old.db` instead.
 
 In both cases below, first take out of the unit any flag from step 10 that
 the older version does not have, because it would not start with it, and run
@@ -474,15 +483,27 @@ for reference.
 Two files matter, both in `/var/lib/wirefan`: `wirefan.db` (SQLite, the
 API keys) and `admin.token`. Everything else is rebuilt from `deploy/`.
 
-SQLite's online backup takes a consistent snapshot of the db and is safe
-while wirefan is running. It needs the `sqlite3` package on the server:
+`wirefan db backup` writes a copy of the key database to a new file. It is
+safe while wirefan is running, checks the copy, and deletes it again if
+anything went wrong:
 
 ```bash
-sudo apt-get install -y sqlite3
+# on the server
+sudo /usr/local/bin/wirefan db backup \
+    --db-path=/var/lib/wirefan/wirefan.db /var/lib/wirefan/backup.db
 ```
 
-A snapshot on the server's own disk is lost with the server, so let
-another machine take one every night. Save this on that machine as
+It prints nothing when it works, and refuses to overwrite a file. Do not
+copy `wirefan.db` with `cp` instead while wirefan is running: recent
+changes can still be in `wirefan.db-wal`.
+
+Releases up to v1.0.2 do not have the command and answer with an error about
+`--allowed-origins`. With one of those, stop wirefan while you copy
+`wirefan.db`. After a clean stop there is no `wirefan.db-wal`, and that one
+file holds everything.
+
+A copy on the server's own disk is lost with the server, so let another
+machine take one every night. Save this on that machine as
 `~/wirefan-backup.sh`:
 
 ```bash
@@ -493,15 +514,15 @@ mkdir -p ~/wirefan-backups
 cd ~/wirefan-backups
 ssh -i ~/.ssh/wirefan_vps ubuntu@<public-ip> '
     sudo rm -f /var/lib/wirefan/backup.db &&
-    sudo sqlite3 /var/lib/wirefan/wirefan.db ".backup /var/lib/wirefan/backup.db" &&
+    sudo /usr/local/bin/wirefan db backup \
+        --db-path=/var/lib/wirefan/wirefan.db /var/lib/wirefan/backup.db &&
     sudo cat /var/lib/wirefan/backup.db' > incomplete.db
 mv incomplete.db "wirefan-$(date +%Y%m%d).db"
 ```
 
-Each run takes a new snapshot and copies that one. If a step fails, the
-job fails, and the files from earlier nights stay as they are. On the
-server the snapshot stays in `/var/lib/wirefan`, where other users cannot
-read it.
+Each run takes a new backup and copies that one. If a step fails, the job
+fails, and the files from earlier nights stay as they are. On the server
+the backup stays in `/var/lib/wirefan`, where other users cannot read it.
 
 Run it once by hand with `sh ~/wirefan-backup.sh`. It has to finish
 without asking for a password, for `sudo` on the server too. Then schedule
@@ -512,11 +533,19 @@ it with `crontab -e`:
 ```
 
 Restore (also the full-host-loss story: provision a fresh box via steps
-1-5, then restore). First copy the snapshot up to the server:
+1-5, then restore). First copy the backup up to the server:
 
 ```bash
 # on the backup machine
 scp -i ~/.ssh/wirefan_vps ~/wirefan-backups/wirefan-20260801.db ubuntu@<public-ip>:
+```
+
+Check it there. This prints how many keys it holds, or an error if the
+file is damaged or needs a newer wirefan:
+
+```bash
+# on the server
+/usr/local/bin/wirefan db check ~/wirefan-20260801.db
 ```
 
 Then swap it in:
@@ -536,7 +565,7 @@ The `rm -f` of the `-wal`/`-shm` sidecars matters: the database runs in
 WAL mode, and sidecars left over from the replaced database would be
 replayed on top of the restored file.
 
-A restore puts the keys back to the moment of the snapshot. Every API key
+A restore puts the keys back to the moment of the backup. Every API key
 minted since then is lost (its clients get `401` until you mint a
 replacement), and every key revoked since then is valid again, so revoke
 those once more (step 6).
@@ -730,7 +759,8 @@ answer within a second, for example because the disk is busy. Only `/v1/ready`
 has that limit, so new connections and sign requests can still succeed then.
 
 `/v1/ready` reads one key and not the whole database, so damage that only
-affects other keys can go unnoticed.
+affects other keys can go unnoticed. `wirefan db check` reads all of it
+(step 8).
 
 `deploy.sh` checks `/v1/health` on purpose: after a rollback it has to check
 an older binary, which may not have `/v1/ready`.
@@ -897,6 +927,18 @@ how to run and smoke-test it. Two container-specific requirements:
   startup with SQLite's unhelpful wording for a directory it cannot
   write:
   `ERROR fatal err="open /var/lib/wirefan/wirefan.db: read schema version: unable to open database file: no such file or directory"`.
+
+Backups work as in step 8, from inside the container. The image has no
+shell, so take the file out with `docker cp`. For a container named
+`wirefan`:
+
+```bash
+f=wirefan-$(date +%Y%m%d-%H%M%S).db
+docker exec wirefan /wirefan db backup /tmp/$f && docker cp wirefan:/tmp/$f .
+```
+
+`--db-path` is not needed here, because the image sets `WIREFAN_STATE_DIR`.
+The copies in the container's `/tmp` go away when the container is replaced.
 
 ## Appendix B: no public IP? Cloudflare Tunnel
 

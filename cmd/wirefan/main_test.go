@@ -750,6 +750,18 @@ func TestLogFlags(t *testing.T) {
 	}
 }
 
+// TestLogFlagsFromMain runs the program itself. TestLogFlags applies the flags
+// the way main does, so it cannot tell if main does. The server fails to start
+// with an address that has no port, and what it logs about that is one line.
+func TestLogFlagsFromMain(t *testing.T) {
+	t.Setenv("WIREFAN_STATE_DIR", t.TempDir())
+	got := runProgram(t, "--allowed-origins=https://example.com", "--store=memory", "--admin-addr=", "--listen=nowhere", "--log-format=json", "--log-level=error")
+	var line struct{ Level, Msg string }
+	if err := json.Unmarshal([]byte(got.stderr), &line); err != nil || got.exit != 1 || line.Level != "ERROR" || line.Msg != "fatal" {
+		t.Errorf("wirefan with --log-format=json --log-level=error: %+v (%v), want exit 1 and one JSON object", got, err)
+	}
+}
+
 func TestParseFlagsRejectsMatchAllOriginsWithoutDev(t *testing.T) {
 	for _, p := range []string{"**", "*.*", "https://*", "http://*", "ws://*", "wss://*", "*://*", "?*", "[", "https://ok.example,**"} {
 		if _, err := parseFlags([]string{"--allowed-origins=" + p}); err == nil {

@@ -300,7 +300,8 @@ the egress controls in [Appendix D](docs/DEPLOY.md#appendix-d-a-public-demo).
 - **`coder/websocket`.** A context-aware API with a small surface, and
   actively maintained (it is the continuation of `nhooyr/websocket`).
 - **SQLite, not a database server.** API keys are a small, rarely written
-  table. One file, zero operations, and backups with `sqlite3 .backup`.
+  table. One file, zero operations, and `wirefan db backup` copies it while
+  the server runs.
 - **No per-channel broadcast lock.** Broadcast snapshots subscribers and
   releases the lock before sending, so concurrent publishes to one channel
   are not serialized behind each other's send loops. (A slow subscriber

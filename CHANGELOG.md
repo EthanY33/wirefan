@@ -80,6 +80,12 @@ exactly what that covers.
   `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
   value 0, so `rate()` and `increase()` no longer miss the first refusal or
   drop.
+- `wirefan db backup [--db-path FILE] DEST` copies the key database to a new
+  file while the server keeps running, and checks the copy.
+  `wirefan db check FILE` says whether a file is an intact key database that
+  this version can open, with its schema version and number of keys. Backups
+  and rollbacks in `docs/DEPLOY.md` no longer need the `sqlite3` package, and
+  the commands also work in the Docker image, which has no shell.
 - `GET /v1/ready` on the public listener, for uptime monitors. It answers
   `200` `ready`, `503` `draining` during shutdown, and `503`
   `key store unavailable` when the key database cannot be read or does not
