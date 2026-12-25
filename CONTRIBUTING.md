@@ -39,6 +39,26 @@ on amd64 and arm64, and Windows; macOS is not tested.
 commands. `make bench` needs Docker and bash; see
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
+## Fuzzing
+
+The fuzz targets, in `*_fuzz_test.go`, feed generated input to the code that
+reads what clients send. `go test` runs each one on its seeds like any other
+test. To have Go look for new inputs that break one:
+
+```bash
+go test -run='^$' -fuzz='^FuzzHandle$' -fuzztime=60s -fuzzminimizetime=100x ./internal/conn
+```
+
+Keep `-fuzzminimizetime`. Without it Go spends most of a short run shortening
+the inputs it already has instead of trying new ones.
+
+`.github/workflows/fuzz.yml` runs every target for 60 s on pull requests that
+touch the code it covers. It is not a required check.
+
+When an input fails, Go writes it to a file under `testdata/fuzz` in that
+package, and the workflow prints the file in its log. Commit the file together
+with the fix. From then on `go test` runs it too.
+
 ## Invariants that reviews check
 
 - **Race-clean.** `go test -race ./...` passes.

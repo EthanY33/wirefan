@@ -1,0 +1,210 @@
+package conn
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/EthanY33/wirefan/internal/auth"
+	"github.com/EthanY33/wirefan/internal/fanout"
+	"github.com/EthanY33/wirefan/internal/ratelimit"
+	"github.com/EthanY33/wirefan/internal/registry"
+	"golang.org/x/time/rate"
+)
+
+// FuzzHandle hands one arbitrary client message to a conn subscribed to
+// "fuzz" and checks every frame that comes back (checkOutbound). handle runs
+// on readPump's goroutine and nothing recovers there, so a message that made
+// it panic would take down the whole server, and anyone with an API key can
+// send one.
+//
+// go test runs the seeds below. CONTRIBUTING.md says how to search for other
+// inputs and what to do with one that fails.
+func FuzzHandle(f *testing.F) {
+	subscribe := func(name string) string {
+		return `{"type":"subscribe","channel":"` + name + `"}`
+	}
+	publish := func(data string) string {
+		return `{"type":"publish","channel":"fuzz","data":` + data + `}`
+	}
+	for _, seed := range []string{
+		// The client frames shown in docs/PROTOCOL.md.
+		`{
+  "type": "subscribe",
+  "channel": "private-room42",
+  "token": "1714932000000:9f8a...c41d:VXNl...c2lnbg"
+}`,
+		`{ "type": "unsubscribe", "channel": "private-room42" }`,
+		`{
+  "type": "publish",
+  "channel": "private-room42",
+  "data": { "msg": "hello", "from": "alice" }
+}`,
+
+		// Channels that need a token: none, junk, and one that is well formed
+		// up to its signature.
+		subscribe("private-x"),
+		subscribe("presence-x"),
+		`{"type":"subscribe","channel":"private-x","token":"junk"}`,
+		`{"type":"subscribe","channel":"presence-x","token":"4102444800000:0123456789abcdef0123456789abcdef:` + strings.Repeat("A", 43) + `"}`,
+
+		// Reserved names, and the one a client may subscribe to.
+		subscribe("_internal"),
+		subscribe("_wirefan-stats"),
+		`{"type":"publish","channel":"_wirefan-stats","data":1}`,
+
+		// Names at the length limit, past it, and long enough that echoing one
+		// would pass 1 KiB. The last is the longest error handle can send: 128
+		// characters that each take six bytes in JSON.
+		subscribe(strings.Repeat("a", 128)),
+		subscribe(strings.Repeat("a", 129)),
+		subscribe(strings.Repeat("a", 2000)),
+		subscribe(`bad\u0001name`),
+		`{"type":"unsubscribe","channel":"` + strings.Repeat(`\u0001`, 128) + `"}`,
+
+		// Publishes that come back as events.
+		`{"type":"publish","channel":"fuzz"}`,
+		publish(`null`),
+		publish(`-1.5e3`),
+		publish(`{"a":[1,{"b":[true,false,null]}],"c":{}}`),
+		publish("\r\n\t[ 1 ,\n\t { \"a b\" : \" c  d \" } ]\n "),
+		publish(`"<b>&</b>"`),
+		publish("\"\u2028\""),
+		publish(`"\ud800"`),
+		`{"type":"publish","channel":"fuzz","data":1,"data":2}`,
+		publish("\"\xff\xfe\""),
+
+		// Not a message at all, or not one with a known type.
+		`{"type":"publish","channel":"fuzz","data":[1,`,
+		`["publish","fuzz"]`,
+		`{"type":1,"channel":"fuzz"}`,
+		`{"type":"nope","channel":"fuzz"}`,
+		``,
+	} {
+		f.Add([]byte(seed))
+	}
+
+	// One for all inputs, because each limiter starts a goroutine.
+	rl := ratelimit.New(1<<30, 1<<30, time.Hour)
+	f.Cleanup(rl.Close)
+	// Random, so no input can hold a token that verifies.
+	secret, err := auth.GenerateSecret()
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		// No socket, because handle never touches it, and no rate limits,
+		// because the limiter all inputs share would soon refuse every one of
+		// them. When handle comes to need another field of Conn, set it here
+		// too.
+		c := &Conn{
+			socketID:      "01J8Z4Q0M3W6B9XKAV5T2C7RPD",
+			apiKeyID:      "fuzz-key",
+			send:          newSendQueue(),
+			registry:      registry.NewSyncMap(),
+			signingSecret: secret,
+			replayCache:   auth.NewReplayCache(),
+			fanout:        fanout.NewPerConn(),
+			rateLimit:     rl,
+			connRate:      rate.NewLimiter(rate.Inf, 0),
+			controlRate:   rate.NewLimiter(rate.Inf, 0),
+			policy:        PolicyDisconnect{},
+			closeReq:      make(chan struct{}, 1),
+			subs:          map[string]*registry.Channel{},
+			maxChannels:   defaultMaxChannelsPerConn,
+		}
+		c.handle(context.Background(), []byte(subscribe("fuzz")))
+		if ack := nextFrame(c); !bytes.Contains(ack, []byte(`"subscribed"`)) {
+			t.Fatalf("subscribing to fuzz: got %q, want an ack", ack)
+		}
+
+		c.handle(context.Background(), raw)
+		// The conn gets its own events, so every message is answered. Without
+		// this a handle that queued nothing would pass every check.
+		frame := nextFrame(c)
+		if frame == nil {
+			t.Fatalf("no frame came back\nmessage: %q", raw)
+		}
+		for ; frame != nil; frame = nextFrame(c) {
+			checkOutbound(t, raw, frame)
+		}
+	})
+}
+
+// nextFrame takes the oldest queued frame off c, or returns nil when there is
+// none.
+func nextFrame(c *Conn) []byte {
+	select {
+	case frame := <-c.send.ch:
+		return frame
+	default:
+		return nil
+	}
+}
+
+// checkOutbound fails t unless frame, which handle queued for the message raw,
+// is one docs/PROTOCOL.md allows. The rules are written out here rather than
+// taken from handler.go, so that a mistake there shows.
+func checkOutbound(t *testing.T, raw, frame []byte) {
+	fail := func(why string) {
+		t.Helper()
+		t.Fatalf("%s\nmessage: %q\nframe: %q", why, raw, frame)
+	}
+
+	if !utf8.Valid(frame) {
+		fail("the frame is not valid UTF-8, which makes a browser drop the connection")
+	}
+	var got struct {
+		Type    string          `json:"type"`
+		Channel string          `json:"channel"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(frame, &got); err != nil {
+		fail("the frame is not a JSON object: " + err.Error())
+	}
+	// sendQueue.offer lets an ack or error land on top of a full queue because
+	// it is this small.
+	if got.Type != "event" && len(frame) > 1024 {
+		fail("a frame that is not an event is over 1 KiB")
+	}
+
+	switch got.Type {
+	case "error", "unsubscribed":
+	case "subscribed":
+		name := got.Channel
+		switch {
+		case name == "" || len(name) > 128:
+			fail("subscribed to a name that is not 1 to 128 bytes")
+		case strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }):
+			fail("subscribed to a name with a control character")
+		case strings.HasPrefix(name, "_") && name != "_wirefan-stats":
+			fail("subscribed to a reserved name")
+		case strings.HasPrefix(name, "private-") || strings.HasPrefix(name, "presence-"):
+			fail("subscribed to a private or presence channel without a valid token")
+		}
+	case "event":
+		if got.Channel != "fuzz" {
+			fail("event on a channel the conn is not subscribed to")
+		}
+		sent := struct {
+			Data json.RawMessage `json:"data"`
+		}{Data: json.RawMessage("null")} // what an absent data is relayed as
+		if err := json.Unmarshal(raw, &sent); err != nil {
+			fail("event for a message that does not decode: " + err.Error())
+		}
+		var want bytes.Buffer
+		if err := json.Compact(&want, sent.Data); err != nil {
+			fail("event for data that is not JSON: " + err.Error())
+		}
+		if !bytes.Equal(got.Data, want.Bytes()) {
+			fail("event data is not the published data, compacted")
+		}
+	default:
+		fail("unknown frame type")
+	}
+}

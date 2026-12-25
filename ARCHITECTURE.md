@@ -77,7 +77,8 @@ wirefan/
 ├── results/            Raw benchmark output and pprof captures behind docs/BENCHMARKS.md
 ├── scripts/bench.sh    Benchmark driver (used by `make bench`)
 ├── scripts/check.sh    The checks a change has to pass, minus the slow ones CI adds
-├── .github/workflows/  ci.yml (Go build/test/lint, govulncheck, JS client, systemd unit), release.yml (tag -> binaries)
+├── .github/workflows/  ci.yml (Go build/test/lint, govulncheck, JS client, systemd unit),
+│                       fuzz.yml (fuzz targets, 60 s each), release.yml (tag -> binaries)
 └── Makefile            build / test / test-race / lint / clean / loadtest / bench-image / bench / release-local / docs-sync
 ```
 
@@ -314,6 +315,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   503, not 401, on /v1/connect and /v1/auth/sign.
 - `internal/conn/handler_test.go`: protocol message dispatch, tokens,
   limits, error-frame `op`/`channel`, payloads not inflated by escaping.
+- `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
+  messages into `handle` and the rules for every frame that comes out.
 - `internal/conn/pumps_test.go`: keepalive.
   `TestKeepaliveIdleReaderOutlivesOldCutoff` runs for 65 s at the
   production timers; `-short` skips it.
