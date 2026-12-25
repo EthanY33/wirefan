@@ -117,4 +117,15 @@ func (s *sqliteStore) RevokeKey(ctx context.Context, id string) error {
 	return nil
 }
 
+// Probe reads a column that is not in the index on ids. SQLite would take an id
+// from that index and not notice that the table cannot be read.
+func (s *sqliteStore) Probe(ctx context.Context) error {
+	var hash string
+	err := s.db.QueryRowContext(ctx, `SELECT secret_hash FROM keys LIMIT 1`).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
 func (s *sqliteStore) Close() error { return s.db.Close() }

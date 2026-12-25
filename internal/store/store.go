@@ -21,5 +21,7 @@ type Store interface {
 	LookupKey(ctx context.Context, id string) (Key, error)
 	ListKeys(ctx context.Context) ([]Key, error)
 	RevokeKey(ctx context.Context, id string) error
+	// Probe reads one key, if there is one, and says whether that worked.
+	Probe(ctx context.Context) error
 	Close() error
 }

@@ -56,4 +56,6 @@ func (m *memoryStore) RevokeKey(_ context.Context, id string) error {
 	return nil
 }
 
+func (m *memoryStore) Probe(context.Context) error { return nil }
+
 func (m *memoryStore) Close() error { return nil }

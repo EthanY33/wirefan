@@ -102,8 +102,10 @@ func New(cfg Config, deps Deps) *Server {
 
 	rest := NewRestHandler(deps.Store, deps.AdminToken, deps.SigningSecret, deps.Hub)
 
-	// Public listener: health, /v1/connect (WS), /v1/auth/sign, static client.
+	// Public listener: health, readiness, /v1/connect (WS), /v1/auth/sign,
+	// static client.
 	s.mux.Handle("/v1/health", s.health)
+	s.mux.Handle("GET /v1/ready", NewReadyHandler(deps.Store, s.health.Draining))
 	rest.RegisterPublic(s.mux)
 	s.mux.Handle("/v1/connect", NewUpgradeHandler(UpgradeDeps{
 		Store:          deps.Store,

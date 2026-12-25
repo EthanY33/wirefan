@@ -61,4 +61,16 @@ func runStoreTests(t *testing.T, factory func(t *testing.T) Store) {
 			t.Errorf("want 2 keys, got %d", len(got))
 		}
 	})
+	t.Run("Probe", func(t *testing.T) {
+		s := factory(t)
+		defer func() { _ = s.Close() }()
+		ctx := context.Background()
+		if err := s.Probe(ctx); err != nil {
+			t.Errorf("without keys: %v", err)
+		}
+		_, _ = s.CreateKey(ctx, "a", "h1")
+		if err := s.Probe(ctx); err != nil {
+			t.Errorf("with a key: %v", err)
+		}
+	})
 }

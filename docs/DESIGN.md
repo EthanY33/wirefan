@@ -94,7 +94,7 @@ two boxes, and `internal/auth` has none of its own):
 | Store       | `internal/store`       | Interface + `memory` + `sqlite` (WAL, BUSY=5s, versioned schema).    |
 | RateLimit   | `internal/ratelimit`   | `golang.org/x/time/rate` token buckets + GC loop: one bucket per `key_id`, and one per `key_id` and client address when that limit is on (§10). |
 | Metrics     | `internal/metrics`     | Prometheus collectors and the `_wirefan-stats` snapshot.             |
-| Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/health`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
+| Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/health`, `/v1/ready`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
 
 Sources: `internal/{hub,conn,fanout,registry,auth,store,ratelimit,metrics,server}/`.
 The client SDK is outside the Go module's packages: TypeScript in
@@ -489,6 +489,7 @@ type Store interface {
     LookupKey(ctx context.Context, id string) (Key, error)
     ListKeys(ctx context.Context) ([]Key, error)
     RevokeKey(ctx context.Context, id string) error
+    Probe(ctx context.Context) error
     Close() error
 }
 ```

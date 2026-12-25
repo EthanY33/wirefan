@@ -39,7 +39,7 @@ release, with a published schedule for retiring `v1`.
 
 ### HTTP API
 
-- Paths, methods and authentication schemes of `/v1/health`,
+- Paths, methods and authentication schemes of `/v1/health`, `/v1/ready`,
   `/v1/auth/sign` and `/v1/keys`.
 - Status codes and JSON field names of their responses. Minor releases may
   add response fields.

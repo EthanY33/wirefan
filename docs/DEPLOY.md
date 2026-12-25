@@ -317,7 +317,14 @@ From your laptop:
 ```bash
 curl -i https://wirefan.example.com/v1/health
 # expect: HTTP/2 200, body: ok
+curl -i https://wirefan.example.com/v1/ready
+# expect: HTTP/2 200, body: ready (404 means the binary is older than this check)
 ```
+
+If you use an uptime monitor, point it at `/v1/ready`. `/v1/health` only
+says that the process is running. `/v1/ready` also fails when wirefan cannot
+read its API keys, and while that lasts no new client can connect. It fails
+too when reading them takes longer than a second (step 10).
 
 The admin token was written by wirefan on first boot. Read it on the
 server (it is deliberately never printed by any tooling):
@@ -681,6 +688,27 @@ Every other startup error (an unreadable state dir, a database from a
 newer wirefan) produces the same `ERROR fatal err=...` shape. During
 graceful shutdown `/v1/health` flips to `503` with body `draining` so
 load balancers can drain; steady state is `200` `ok`.
+
+`/v1/ready` is the one to monitor. It answers `200` `ready` in steady state
+and `503` `draining` during shutdown like `/v1/health`, and also `503`
+`key store unavailable` when the key database cannot be read. New
+connections and sign requests are then refused with the same words, while
+`/v1/health` stays `200`. The cause is in the log:
+
+```bash
+sudo journalctl -u wirefan --since "10 min ago" | grep 'lookup key'
+# ... ERROR ready: lookup key err="disk I/O error"
+```
+
+`context deadline exceeded` as the cause means that the database did not
+answer within a second, for example because the disk is busy. Only `/v1/ready`
+has that limit, so new connections and sign requests can still succeed then.
+
+`/v1/ready` reads one key and not the whole database, so damage that only
+affects other keys can go unnoticed.
+
+`deploy.sh` checks `/v1/health` on purpose: after a rollback it has to check
+an older binary, which may not have `/v1/ready`.
 
 ### API key changes and failed admin logins
 

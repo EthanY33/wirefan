@@ -80,6 +80,12 @@ exactly what that covers.
   `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
   value 0, so `rate()` and `increase()` no longer miss the first refusal or
   drop.
+- `GET /v1/ready` on the public listener, for uptime monitors. It answers
+  `200` `ready`, `503` `draining` during shutdown, and `503`
+  `key store unavailable` when the key database cannot be read or does not
+  answer within a second. While it cannot be read, every new connection is
+  refused, but `/v1/health` still answers `200`. `/v1/health` itself has not
+  changed.
 - The log now records API key changes and failed admin logins: one line for
   each key created (`key.create`) or revoked (`key.revoke`), and a warning
   for each request without the right admin token (`admin.auth_failed`).

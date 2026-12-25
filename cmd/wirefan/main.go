@@ -363,7 +363,7 @@ func ensureStateDir() (string, error) {
 // "Tuning limits", says what raising each one costs.
 func parseFlags(args []string) (appConfig, error) {
 	fs := flag.NewFlagSet("wirefan", flag.ContinueOnError)
-	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/health, static client)")
+	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/health, /v1/ready, static client)")
 	adminAddr := fs.String("admin-addr", "127.0.0.1:6060", "admin listener address (/metrics, /debug/pprof/*, /v1/keys); empty disables")
 	origins := fs.String("allowed-origins", "", "comma-separated WebSocket Origin allowlist (e.g. https://example.com,https://staging.example.com); patterns that match every origin, such as '*', are rejected outside --dev")
 	dev := fs.Bool("dev", false, "developer mode: permits --allowed-origins=*")

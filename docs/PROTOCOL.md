@@ -602,6 +602,7 @@ Public listener:
 | GET    | `/v1/connect`         | `?key=<id>`                   | WebSocket upgrade (§3).                |
 | POST   | `/v1/auth/sign`       | `Bearer <id>:<secret>` (prefix optional) | Sign a `private-` or `presence-` channel token. Body: `{socket_id, channel}`. Returns `{token}`. Status codes in §4. |
 | GET    | `/v1/health`          | none                          | `200 ok` while serving; `503 draining` during shutdown. |
+| GET    | `/v1/ready`           | none                          | `200 ready` while serving with API keys that can be read (it tries one of them); `503 draining` during shutdown; `503 key store unavailable` when they cannot be read, which is then also the answer of `/v1/connect` (§3.2) and `/v1/auth/sign` (§4), or when that takes longer than 1 second, a limit those two do not have. |
 | GET    | `/`                   | none                          | Embedded demo client (web/).           |
 
 Admin listener:

@@ -67,7 +67,7 @@ wirefan/
 │   ├── metrics/        Prometheus collectors
 │   ├── ratelimit/      Per-key token-bucket limiter with background GC
 │   ├── registry/       name → *Channel map (sync.Map and sharded impls), empty-channel sweep
-│   ├── server/         HTTP servers and muxes, /v1/health, REST handlers, WS upgrade handler
+│   ├── server/         HTTP servers and muxes, /v1/health, /v1/ready, REST handlers, WS upgrade handler
 │   └── store/          API-key persistence (memory + SQLite with versioned migrations)
 ├── clients/js/         @wirefan/client TypeScript SDK (own 0.x version, own tests)
 ├── web/                Embedded demo client (go:embed); wirefan-client.js is a vendored build of clients/js
@@ -125,12 +125,12 @@ numbers do not).
    `registry.SweepLoop` (removes channels with no subscribers once a
    minute), then calls `Server.Run`.
 3. `internal/server/server.go: New`: calls `metrics.Register` and
-   registers routes. Public mux: `/v1/health`, `POST /v1/auth/sign`, WS
-   at `/v1/connect`, and the embedded demo at `/`. Admin mux (separate
-   listener, `--admin-addr`, default `127.0.0.1:6060`): `/v1/keys`,
-   `/metrics`, `/debug/pprof/*`. Only the `/v1/keys` routes check the
-   admin token; the rest rely on the listener being loopback or
-   internal. The public `http.Server` gets
+   registers routes. Public mux: `/v1/health`, `GET /v1/ready`,
+   `POST /v1/auth/sign`, WS at `/v1/connect`, and the embedded demo at
+   `/`. Admin mux (separate listener, `--admin-addr`, default
+   `127.0.0.1:6060`): `/v1/keys`, `/metrics`, `/debug/pprof/*`. Only the
+   `/v1/keys` routes check the admin token; the rest rely on the listener
+   being loopback or internal. The public `http.Server` gets
    `ConnContext: conn.WithNetConn`, so `conn.Run` can reach the TCP
    connection under each WebSocket.
 4. `internal/server/server.go: Server.Run`: starts both `http.Server`s
@@ -317,7 +317,7 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   returns within its ctx when peers never read, and frees the socket of a
   peer stalled mid-frame.
 - `internal/server/health_test.go`: `/v1/health` 200, and 503 while
-  draining.
+  draining; `/v1/ready` also 503 when the key store cannot answer.
 - `internal/server/rest_test.go`: key admin, revoke closing live conns,
   `/v1/auth/sign` input checks.
 - `internal/server/audit_test.go`: the log lines for admin events, and that
