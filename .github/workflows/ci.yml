@@ -12,17 +12,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Linux on both architectures the releases ship, and Windows, which
+    # CONTRIBUTING.md documents for contributors. Each leg runs to the end, so
+    # a failure on one system does not hide a failure on another.
+    #
+    # release.yml builds the binaries on the same two Ubuntu runners and runs no
+    # tests of its own, so both files have to name the same ones.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: go.mod and go.sum are tidy
+        # One leg is enough for this and for the linter below. It can't be
+        # Windows: a checkout there has CRLF line endings, and tidy writes LF,
+        # so -diff would report changes that are not real.
+        if: matrix.os == 'ubuntu-24.04'
         run: go mod tidy -diff
       - run: go build ./...
-      - run: go test -race ./...
+      # On Windows -short leaves out the one test that takes 65 seconds, as
+      # scripts/check.sh does. Linux runs it on both architectures.
+      - run: go test -race ${{ runner.os == 'Windows' && '-short' || '' }} ./...
       - uses: golangci/golangci-lint-action@v9
+        if: matrix.os == 'ubuntu-24.04'
         with:
           # golangci-lint refuses modules that target a newer Go than the one
           # it was built with. go.mod targets go 1.26.0; v2.11.4 is built with
