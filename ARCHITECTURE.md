@@ -337,6 +337,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   field-shift forgery, non-canonical jti.
 - `cmd/wirefan/main_test.go`: flag parsing, `--version`, boot and clean
   exit, SQLite keys surviving a restart.
+- `cmd/loadtest/main_test.go`: runs the load generator as its own process
+  against a real upgrade handler and checks its exit codes 0, 2, 3, 5 and 7
+  and its `SUMMARY` line.
 - `clients/js/test/`: unit tests plus an end-to-end suite against a real
   server binary (`WIREFAN_BIN`, or `wirefan`/`wirefan.exe` at the repo
   root; skipped with a notice otherwise).

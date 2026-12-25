@@ -4,7 +4,8 @@
 # session, so keep it fast.
 #
 # Left to CI: the one test that -short skips, which holds a connection open for
-# 65 seconds, and govulncheck, which a new advisory can fail with no change here.
+# 65 seconds, govulncheck, which a new advisory can fail with no change here, and
+# the shellcheck step, because not every machine has it.
 cd "$(dirname "$0")/.." || exit 1
 export NO_COLOR=1 # color codes would eat the space the Stop hook has for errors
 

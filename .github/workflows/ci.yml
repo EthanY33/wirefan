@@ -110,6 +110,12 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: clients/js/package-lock.json
+      - name: shellcheck
+        # Here and not in check.sh, because the runner has it and other machines
+        # may not. Only warnings and errors count, so a newer version on the
+        # runner can't fail this over style. egress-guard has no .sh ending, so
+        # it is listed by name.
+        run: shellcheck -S warning scripts/*.sh deploy/*.sh deploy/demo/egress-guard .claude/hooks/on-stop.sh
       - run: bash scripts/check.sh
 
   check:
