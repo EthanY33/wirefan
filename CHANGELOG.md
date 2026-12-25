@@ -47,6 +47,10 @@ exactly what that covers.
   the Caddyfile and saves the previous one as `.bak`. See `docs/DEPLOY.md`,
   step 5. An `--admin-addr` that names its interface, such as
   `[fe80::1%wg0]:6060`, then needs a drop-in, which step 9 has.
+- The restore steps in `docs/DEPLOY.md` section 8 put the backup in place with
+  `install -T` instead of `cp`. If somebody who had broken into wirefan left a
+  link in place of `wirefan.db`, the old steps overwrote the file it points to
+  as root and gave it to wirefan. If you keep a copy of them, replace it.
 - New API keys get an id that nobody can work out. It came from the same
   generator as the socket and event ids that clients see, which can be
   predicted from a few of them, and the id of a key is enough to connect and
