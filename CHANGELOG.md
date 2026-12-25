@@ -207,6 +207,10 @@ exactly what that covers.
   now named in a warning at startup. It used to be dropped without a word,
   and behind that proxy the limit of 200 connections per client IP then
   applied to all clients together. The server still starts.
+- The log gets at most one `ws upgrade failed` warning a second, after the
+  first ten since the start. There was one for every failed upgrade, so anybody
+  who knew the id of a key could write as many as they liked, and journald then
+  drops other lines of the same service, such as those about API key changes.
 - JavaScript client: `authorize()` now has a deadline, `authorizeTimeoutMs`
   (default: the value of `ackTimeoutMs`). If it does not settle in time the
   attempt fails with the new `AuthorizeTimeoutError`, which a resubscribe

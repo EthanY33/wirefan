@@ -370,7 +370,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/server/audit_test.go`: the log lines for admin events, and that
   they hold no secret or token.
 - `internal/server/upgrade_test.go`: key check, trusted proxies and
-  `X-Forwarded-For`, per-IP cap and per-address rate limit (IPv6 by /64).
+  `X-Forwarded-For`, per-IP cap and per-address rate limit (IPv6 by /64), and
+  how many failed upgrades are logged.
 - `internal/server/auth_refusal_test.go`: the refusing side of the
   credential checks (wrong secret, revoked key, wrong admin token,
   disallowed Origin, replayed token), and which refusals a page on another

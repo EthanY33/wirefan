@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/EthanY33/wirefan/internal/auth"
@@ -21,6 +22,7 @@ import (
 	"github.com/EthanY33/wirefan/internal/store"
 	"github.com/coder/websocket"
 	"github.com/oklog/ulid/v2"
+	"golang.org/x/time/rate"
 )
 
 // defaultIPCap is the per-source-IP active-connection ceiling. Anyone trying
@@ -100,6 +102,7 @@ type UpgradeDeps struct {
 type UpgradeHandler struct {
 	deps           UpgradeDeps
 	trustedProxies []netip.Prefix
+	upgradeFailed  rate.Sometimes // limits the warnings about failed upgrades
 
 	ipMu    sync.Mutex
 	ipCount map[string]int
@@ -110,6 +113,7 @@ func NewUpgradeHandler(deps UpgradeDeps) *UpgradeHandler {
 	return &UpgradeHandler{
 		deps:           deps,
 		trustedProxies: parseTrustedProxies(os.Getenv("WIREFAN_TRUSTED_PROXIES")),
+		upgradeFailed:  rate.Sometimes{First: 10, Interval: time.Second},
 		ipCount:        map[string]int{},
 		ipCap:          parseIPCap(os.Getenv("WIREFAN_IP_CAP")),
 	}
@@ -337,7 +341,12 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, err := websocket.Accept(w, r, opts)
 	if err != nil {
 		if !errors.Is(err, http.ErrAbortHandler) {
-			slog.Warn("ws upgrade failed", "err", sanitizeLogValue(err.Error()))
+			// Whoever knows a key id can get here as often as they like, and
+			// journald drops what a service logs above a rate. A line for each
+			// failure would cost the audit lines that come in between.
+			h.upgradeFailed.Do(func() {
+				slog.Warn("ws upgrade failed", "err", sanitizeLogValue(err.Error()))
+			})
 		}
 		return
 	}

@@ -802,10 +802,11 @@ client:
   key` error in the log), `phantom_cap` (the per-IP connection cap;
   `429`) and `draining` (an upgrade attempted during shutdown; `503`).
   Origin mismatches are not counted here: they get `403` and a
-  `ws upgrade failed` warning in the log. From the second failed dial in
-  a row on, the JavaScript client also sends a plain GET to learn the
-  reason, so expect up to two counts, or two of those warnings, for each
-  of its attempts.
+  `ws upgrade failed` warning in the log. After the first ten since it
+  started, wirefan writes at most one of those warnings a second, so that
+  they cannot push other lines out of the journal. From the second failed
+  dial in a row on, the JavaScript client also sends a plain GET to learn
+  the reason, so expect up to two counts for each of its attempts.
 - `wirefan_auth_failures_total` (counter): failed subscribe-token checks
   on `private-`/`presence-` channels.
 - `wirefan_rate_limited_total{scope, op}` (counter): requests a rate
