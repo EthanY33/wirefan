@@ -2,9 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -154,22 +156,35 @@ func TestAuditAdminEvents(t *testing.T) {
 
 // TestAuditBoundsCallerText: the key name and the path of a refused request
 // are the caller's own words, and the path needs no token at all. Neither may
-// put a line break in the log or grow a line past sanitizeLogValue's 1 KiB.
+// put a control character or a noncharacter in the log or grow a line past
+// sanitizeLogValue's 1 KiB. A line break could forge a line. U+0085 stands for
+// the control characters from U+0080 on, and U+FDD0 and U+FFFE stand for the
+// noncharacters. Go writes all of those into JSON as they are, and journalctl
+// then shows "[... blob data]" in place of the line.
 func TestAuditBoundsCallerText(t *testing.T) {
-	a := newAuditRig(t)
 	long := strings.Repeat("x", 4096)
+	for _, char := range []string{"\n", "\u0085", "\ufdd0", "\ufffe"} {
+		t.Run(fmt.Sprintf("%+q", char), func(t *testing.T) {
+			a := newAuditRig(t)
+			name, err := json.Marshal("a" + char + "b" + long)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.call(t, "POST", "/v1/keys", "Bearer "+auditAdminToken, `{"name":`+string(name)+`}`, http.StatusCreated)
+			a.call(t, "DELETE", "/v1/keys/a"+url.PathEscape(char)+"b"+long, "", "", http.StatusUnauthorized)
 
-	a.call(t, "POST", "/v1/keys", "Bearer "+auditAdminToken, `{"name":"a\nb`+long+`"}`, http.StatusCreated)
-	a.call(t, "DELETE", "/v1/keys/a%0Ab"+long, "", "", http.StatusUnauthorized)
-
-	lines := a.lines(t)
-	if len(lines) != 2 {
-		t.Fatalf("%d log lines, want 2: %v", len(lines), lines)
-	}
-	for i, c := range []struct{ field, prefix string }{{"name", "a?bxxx"}, {"path", "/v1/keys/a?bxxx"}} {
-		got, _ := lines[i][c.field].(string)
-		if !strings.HasPrefix(got, c.prefix) || len(got) != 1024 {
-			t.Errorf("%s is %d bytes, %.20q...; want 1024 bytes starting with %q", c.field, len(got), got, c.prefix)
-		}
+			lines := a.lines(t)
+			if len(lines) != 2 {
+				t.Fatalf("%d log lines, want 2: %v", len(lines), lines)
+			}
+			// The text is cut first, and then the character becomes one byte.
+			want := 1024 - len(char) + 1
+			for i, c := range []struct{ field, prefix string }{{"name", "a?bxxx"}, {"path", "/v1/keys/a?bxxx"}} {
+				got, _ := lines[i][c.field].(string)
+				if !strings.HasPrefix(got, c.prefix) || len(got) != want {
+					t.Errorf("%s is %d bytes, %.20q...; want %d bytes starting with %q", c.field, len(got), got, want, c.prefix)
+				}
+			}
+		})
 	}
 }

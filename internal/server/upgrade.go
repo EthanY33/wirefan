@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/EthanY33/wirefan/internal/auth"
 	"github.com/EthanY33/wirefan/internal/conn"
@@ -114,8 +115,12 @@ func NewUpgradeHandler(deps UpgradeDeps) *UpgradeHandler {
 	}
 }
 
-// sanitizeLogValue strips characters that could let an attacker inject a fake
-// log line via reflected headers (CR, LF, NUL, vertical-tab, escape, DEL).
+// sanitizeLogValue puts a '?' in place of every control character except a tab,
+// and in place of every Unicode noncharacter, such as U+FFFE.
+// CR and LF could let an attacker inject a fake log line via reflected headers.
+// U+0080 to U+009F and the noncharacters have to go too, because the JSON handler
+// writes them as they are and journalctl hides a line that holds one. Some
+// terminals also obey U+0080 to U+009F.
 // Returns the value unchanged when no such characters appear, which is the
 // hot path for clean errors. Limited to 1 KiB so a giant request header
 // can't blow up the log volume on a sustained 4xx loop.
@@ -126,11 +131,9 @@ func sanitizeLogValue(s string) string {
 	}
 	clean := true
 	for _, r := range s {
-		if r == '\n' || r == '\r' || r == 0 || r == 0x1b || r == 0x7f || r < 0x20 {
-			if r != '\t' {
-				clean = false
-				break
-			}
+		if r != '\t' && unicode.In(r, unicode.Cc, unicode.Noncharacter_Code_Point) {
+			clean = false
+			break
 		}
 	}
 	if clean {
@@ -138,7 +141,7 @@ func sanitizeLogValue(s string) string {
 	}
 	out := make([]rune, 0, len(s))
 	for _, r := range s {
-		if r == '\n' || r == '\r' || r == 0 || r == 0x1b || r == 0x7f || (r < 0x20 && r != '\t') {
+		if r != '\t' && unicode.In(r, unicode.Cc, unicode.Noncharacter_Code_Point) {
 			out = append(out, '?')
 			continue
 		}
