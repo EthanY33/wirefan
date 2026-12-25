@@ -1,205 +1,172 @@
 # 02. Protocol and API
 
-Epic label: `epic:protocol-api`. Tracking issue: [#96](https://github.com/EthanY33/wirefan/issues/96). Milestones: v1.1 (text-only fix), v1.2
-(the rest). Estimate: 21 h.
+Epic label: `epic:protocol-api`. Estimate: 21 h, of which 16 h shipped in
+v1.1 and 5 h are not scheduled.
 
 ## Goal
 
 1. Let an app server publish to a channel with one HTTP request instead of
-   holding a subscribed WebSocket.
+   holding a subscribed WebSocket. Shipped in v1.1.
 2. Let a WebSocket publisher learn the id the server assigned to its event
-   and match failures to the publish that caused them.
+   and match failures to the publish that caused them. Shipped in v1.1.
 3. Enforce the text-only rule that `docs/PROTOCOL.md` section 2 already
-   states.
+   states. Shipped in v1.1.
 4. Describe the REST API in a machine-readable spec that cannot drift from
-   the router.
+   the router. Not scheduled.
 
 ## Current state
 
-* **Publish needs a socket.** `internal/conn/handler.go: handlePublish`
-  (around lines 212-225) refuses with `NOT_SUBSCRIBED` unless the
-  connection holds the channel. `docs/PROTOCOL.md` 5.7: the publisher
-  receives its own event, with no echo suppression. The public REST routes
-  are only `POST /v1/auth/sign` (`internal/server/rest.go: RegisterPublic`,
-  around line 66); admin routes are `/v1/keys` (`RegisterAdmin`, lines
-  73-77). Route wiring is in `internal/server/server.go` (lines 89-116).
-* **Publish is unacknowledged.** `handlePublish` mints the event id with
-  `ulid.Make().String()` (around line 234) and builds the frame with
-  `marshalFrame` (around line 288). `docs/PROTOCOL.md` 5.7: "A successful
-  publish is not acknowledged."
-* **Binary frames are processed.** `internal/conn/pumps.go: readPump`
-  (line 52) does `_, raw, err := c.ws.Read(ctx)` and discards the message
-  type, so a binary frame containing JSON is handled like a text frame.
-  `docs/PROTOCOL.md` 2 says the transport is text only and clients MUST send
-  text. The JS client drops non-string frames on receipt
-  (`clients/js/src/index.ts`, `#onMessage`).
+* **An app server publishes over HTTP.** `POST /v1/publish` is mounted next
+  to `/v1/auth/sign` (`internal/server/rest.go: RegisterPublic`). On a
+  WebSocket, `internal/conn/handler.go: handlePublish` still refuses with
+  `NOT_SUBSCRIBED` unless the connection holds the channel, and the
+  publisher still receives its own event (`docs/PROTOCOL.md` 5.7).
+* **A publish is confirmed on request.** A `publish` frame with a `ref` gets
+  a `published` frame or an `error` with the same `ref`. Without a `ref` a
+  successful publish is still not acknowledged.
+* **Binary frames are refused.** `internal/conn/pumps.go: readPump` answers
+  them with `BAD_FRAME`.
 * **No machine-readable spec.** No `openapi.yaml` exists. The REST API is
   documented as prose tables in `docs/PROTOCOL.md` sections 4 and 13.
 
-## Proposed design
+## Shipped in v1.1
 
 ### `POST /v1/publish`
 
-Mounted in `RestHandler.RegisterPublic` next to `/v1/auth/sign`.
+[#66](https://github.com/EthanY33/wirefan/issues/66). `docs/PROTOCOL.md`
+13.1 has the request, the checks in their order and all the answers.
 
-```
-POST /v1/publish
-Authorization: Bearer <key_id>:<key_secret>
-Content-Type: application/json
+Built differently from the plan, or settled while building:
 
-{
-  "channel": "private-room42",
-  "data": { "msg": "deploy finished" },
-  "exclude_socket_id": "01HKQ8M9F7XPQVJZ4YCZ7G3W2A"
-}
-```
-
-```
-HTTP/1.1 202 Accepted
-Content-Type: application/json
-
-{ "id": "01HKQ8N2C4T9V6M1R8E5JX0B7D" }
-```
-
-| Status | Body | Cause |
-| ------ | ---- | ----- |
-| 202 | `{id}` | Accepted and handed to the fanout, including when the channel has no subscribers. |
-| 400 | plain text | Body not JSON, unknown field, invalid channel name (same rules as `conn.ValidateChannelName`), `_`-prefixed channel, or a malformed `exclude_socket_id`. |
-| 401 | `bad credentials` | Same check as `/v1/auth/sign`. |
-| 413 | plain text | Body over 64 KiB, the same cap as an inbound WebSocket message. |
-| 429 | plain text, `Retry-After` | The key's shared bucket is empty. |
-
-Implementation:
-
-* Factor the credential check out of `sign` into `authKey(r) (store.Key, bool)`.
-* Extract `conn.BuildEvent(channel string, data json.RawMessage) (id string, frame []byte)`
-  from `handlePublish`, so REST and WebSocket publishes produce
-  byte-identical frames.
-* `NewRestHandler` gains the `Registry`, `Fanout` and `RateLimit`
-  dependencies. The handler calls `registry.GetOrCreate` (or a lookup that
-  does not create when there are no subscribers), then `fanout.Broadcast`,
-  and records `metrics.Published` and `metrics.Latency` as the socket path
-  does.
-* `exclude_socket_id` skips one subscriber during the hub-level send loop.
-  This is the common pattern of "an app server relays a browser's action
-  to everyone except that browser".
-* Key scopes from `03-key-management.md` apply here once they land: a
-  subscribe-only key is refused.
+* The optional `exclude_socket_id` was left out. A request with it gets
+  `400`, like any unknown field, so a later 1.x can still add it. It would
+  skip one subscriber in the hub-level send loop, for an app server that
+  relays a browser's action to everyone except that browser.
+* The shared function is `conn.Publish` instead of `conn.BuildEvent`. It
+  builds the frame, counts the publish and hands it to the fanout, so REST
+  and WebSocket publishes cannot differ.
+* The handler looks a channel up and never creates one. A channel without
+  subscribers gets a `202` with an id, and the registry stays as it is.
+* Three answers were added to the planned table: `503 draining`, `503 key
+  store unavailable`, and `403` for what the scopes of a key do not allow.
+* The body may be as long as a WebSocket message, so the cap follows
+  `--max-frame-bytes`.
+* Of the rate limits only the key's own applies. A `429` counts as
+  `wirefan_rate_limited_total{scope="key",op="publish"}`.
 
 ### Publish ack
 
-Opt-in through a new optional `ref` field on `publish`. Without `ref`,
-nothing changes and no new frame is sent.
+[#67](https://github.com/EthanY33/wirefan/issues/67). `docs/PROTOCOL.md` 5.7
+has the rules for `ref` and `published`, and `clients/js/README.md`
+("Confirmed publishes") says what each outcome of `publishWithAck()` means.
 
-```json
-{ "type": "publish", "channel": "chat", "data": { "msg": "hi" }, "ref": "p-17" }
-```
-
-```json
-{ "type": "published", "channel": "chat", "ref": "p-17", "id": "01HKQ8N2C4T9V6M1R8E5JX0B7D" }
-```
-
-The `published` frame is queued after `fanout.Broadcast` returns. It is an
-ack frame and, like other acks (`docs/PROTOCOL.md` 11), can be dropped when
-the send buffer is full. An `error` frame answering a publish that carried
-`ref` echoes it:
-
-```json
-{ "type": "error", "code": "RATE_LIMITED_CONN", "message": "too many publishes on this connection", "op": "publish", "channel": "chat", "ref": "p-17" }
-```
-
-`ref` is a string of at most 64 bytes. A longer `ref` is treated as absent
-(the publish proceeds, no ack is sent and errors do not echo it), so a
-client bug cannot make the server copy large strings into ack frames. In
-`@wirefan/client`,
-`publish()` keeps its fire-and-forget signature, and a new
-`publishWithAck(channel, data): Promise<string>` sends a generated `ref`
-and resolves with the id, reusing the `#pending` / `#settleOp` machinery in
-`clients/js/src/index.ts`.
+* `published` goes out after the broadcast. It says that the server accepted
+  the publish, not that anybody received it, and it can arrive before or
+  after the publisher's own event.
+* A `ref` counts only if it is a string of 1 to 64 bytes without control
+  characters. Anything else is ignored, as if the field were absent.
+* `FORBIDDEN_SCOPE` echoes the `ref` as well.
+* `publishWithAck()` keeps its calls in a map of their own, by `ref`. The
+  planned `#pending` list goes by kind and channel, which cannot tell two
+  publishes to one channel apart.
+* The send queue has 320 slots, because a burst within the limits can now
+  bring one client 200 events and 100 `published` frames.
 
 ### Text-only inbound frames
 
-`readPump` captures the message type. A `websocket.MessageBinary` frame is
-answered with a new error code and not processed:
+[#48](https://github.com/EthanY33/wirefan/issues/48). Shipped as designed. A
+binary frame gets a `BAD_FRAME` error without `op` or `channel`, it is not
+processed, and the connection stays open.
 
-```json
-{ "type": "error", "code": "BAD_FRAME", "message": "binary frames are not supported" }
-```
+## Not scheduled
 
-The connection stays open, matching the rule in `docs/PROTOCOL.md` 7 that
-error frames never close it. `BAD_FRAME` carries no `op` or `channel`, like
-`BAD_JSON`.
+The issue of this item is closed. Its design is kept here in full.
 
 ### OpenAPI spec
 
-`docs/openapi.yaml` (OpenAPI 3.1) with two `servers` entries (public and
-admin listener), the two bearer schemes, every status code and plain-text
-body from `docs/PROTOCOL.md` 4 and 13, and the 101/401/403/429/503 answers
-of `/v1/connect`. A Go test in `internal/server` parses the spec and asserts
-that its method and path pairs equal the routes registered by
-`RegisterPublic`, `RegisterAdmin` and `server.go`, so a route added without
-a spec entry fails `go test`. A pinned linter (Redocly CLI or Spectral)
-runs in `ci.yml`. The spec lands before `POST /v1/publish`, so the new route
-is written into it as part of that issue.
+Not scheduled ([#65](https://github.com/EthanY33/wirefan/issues/65), 5 h),
+because nothing in the project needs a machine-readable spec yet.
+`docs/PROTOCOL.md` sections 4 and 13 already list every route with its auth,
+request body and answers. A spec would be a second copy of the same tables
+to keep in step, with a YAML parser and a linter to maintain. It becomes
+worth building once somebody wants generated clients.
+
+The design is `docs/openapi.yaml` (OpenAPI 3.1) with two `servers` entries
+(public and admin listener), the two bearer schemes, every status code and
+plain-text body from `docs/PROTOCOL.md` 4 and 13, and the
+101/401/403/429/503 answers of `/v1/connect`. A Go test in `internal/server`
+parses the spec and asserts that its method and path pairs equal the routes
+registered by `RegisterPublic`, `RegisterAdmin` and `server.go`, so a route
+added without a spec entry fails `go test`. A pinned linter (Redocly CLI or
+Spectral) runs in `ci.yml`. The spec covers HTTP only. An AsyncAPI document
+for the WebSocket frames is not part of it.
+
+What to know before building it:
+
+* `go.mod` has no YAML module, so the Go test adds a dependency.
+* The spec was meant to land before `POST /v1/publish`. That route is there
+  now, so the spec has to cover what v1.1 added: `/v1/publish`, `/v1/ready`,
+  `/v1/keys/{id}/rotate` and the `scopes` of `POST /v1/keys`.
+* Two checks belong to the acceptance: generate a client with
+  openapi-generator and try it against a server, and link the spec from the
+  docs table in `README.md`.
 
 ## Protocol and API changes
 
-| Change | Kind under COMPATIBILITY.md |
-| ------ | --------------------------- |
-| `POST /v1/publish` on the public listener | New path |
-| Optional `ref` on `publish` | New optional field |
-| New frame type `published` (Server to Client) | New frame type |
-| Optional `ref` on `error` | New optional field |
-| New error code `BAD_FRAME` | New error code |
-| `docs/openapi.yaml` | Documentation |
-
-`docs/PROTOCOL.md` changes: the direction table in 5.1 gains `published`;
-5.7 describes `ref`; 7 gains `BAD_FRAME`; 2 states that binary frames are
-answered with `BAD_FRAME`; 13 gains `POST /v1/publish`.
+| Change | Kind under COMPATIBILITY.md | Status |
+| ------ | --------------------------- | ------ |
+| `POST /v1/publish` on the public listener | New path | v1.1 |
+| Optional `ref` on `publish` | New optional field | v1.1 |
+| New frame type `published` (Server to Client) | New frame type | v1.1 |
+| Optional `ref` on `error` | New optional field | v1.1 |
+| New error code `BAD_FRAME` | New error code | v1.1 |
+| `docs/openapi.yaml` | Documentation | not scheduled |
 
 ## Compatibility impact
 
-All four changes are additions allowed in a 1.x minor. A 1.0 client never
+The changes in v1.1 are additions allowed in a 1.x minor. A 1.0 client never
 sends `ref`, so it never receives `published`. Clients already must treat an
 unknown error code as a failure (`docs/PROTOCOL.md` 7, 14). A client that
-sent binary frames was already violating a MUST in `docs/PROTOCOL.md` 2;
-the CHANGELOG lists the change as a conformance fix.
+sent binary frames was already violating a MUST in `docs/PROTOCOL.md` 2, and
+the CHANGELOG lists that change as a conformance fix.
 
 ## Task breakdown
 
-| Order | Issue | Milestone | Est. |
-| ----- | ----- | --------- | ---- |
-| 1 | [#48](https://github.com/EthanY33/wirefan/issues/48) | v1.1 | 2 h |
-| 2 | [#65](https://github.com/EthanY33/wirefan/issues/65) | v1.2 | 5 h |
-| 3 | [#66](https://github.com/EthanY33/wirefan/issues/66) | v1.2 | 8 h |
-| 4 | [#67](https://github.com/EthanY33/wirefan/issues/67) | v1.2 | 6 h |
+| Order | Issue | Est. | Status |
+| ----- | ----- | ---- | ------ |
+| 1 | [#48](https://github.com/EthanY33/wirefan/issues/48) Text-only inbound frames | 2 h | v1.1 |
+| 2 | [#65](https://github.com/EthanY33/wirefan/issues/65) OpenAPI spec | 5 h | not scheduled |
+| 3 | [#66](https://github.com/EthanY33/wirefan/issues/66) `POST /v1/publish` | 8 h | v1.1 |
+| 4 | [#67](https://github.com/EthanY33/wirefan/issues/67) Publish ack | 6 h | v1.1 |
 
 ## Test plan
 
-* `handler_test.go`: a binary frame containing a valid subscribe produces
-  `BAD_FRAME` and no subscription; text frames are unaffected.
-* REST publish: a subscriber on a WebSocket receives an `event` byte-identical
-  to one produced by a WebSocket publish with the same data (golden
-  comparison of the frame minus `id`); 401, 400, 413 and 429 cases;
-  publishing to an empty channel returns 202; `exclude_socket_id` suppresses
-  exactly one delivery; a race test runs REST publishes concurrently with
-  WebSocket subscribe and unsubscribe under `-race`.
-* Publish ack: no `published` frame without `ref`; exactly one with `ref`,
-  whose `id` equals the `event.id` subscribers saw; error frames echo `ref`;
-  JS unit tests on the fake WebSocket and one integration test against the
-  real server.
-* OpenAPI: the route-parity test fails when a route is added without a spec
-  entry (checked by temporarily adding one); the linter passes in CI.
+Shipped with v1.1:
+
+* `TestBinaryFrameRejectedWithBADFrame` in `internal/conn`: a binary frame
+  that holds a valid subscribe gets `BAD_FRAME` and no subscription.
+* `internal/server/publish_test.go`: a subscriber gets the same `event` from
+  a REST publish and from a WebSocket publish, every refusal, a channel
+  without subscribers, and REST publishes while channels come and go.
+* `TestPublishAck` in `internal/conn`, `clients/js/test/client.test.ts`, and
+  `clients/js/test/integration.test.ts` against the real server.
+
+For the OpenAPI spec: the route-parity test fails when a route is added
+without a spec entry (checked by temporarily adding one), and the linter
+passes in CI.
+
+## Known gaps
+
+* A client that sends `Connection: close`, as Python's `urllib` does, can
+  get a connection reset instead of the `401` from `/v1/auth/sign` or
+  `/v1/publish`. Both refuse before they have read the body.
+* Large bursts from several connections at the same moment can still close a
+  subscriber that is reading, whether they come over WebSockets or as
+  parallel `/v1/publish` requests. `docs/PROTOCOL.md` section 9 has the
+  cases.
 
 ## Open questions
 
-* Should REST publish create a channel entry in the registry when it has
-  no subscribers, or skip the fanout entirely? Skipping avoids churn for
-  the sweeper; creating keeps one code path.
-* Should `exclude_socket_id` require that the socket was opened with the
-  calling key, for the same reason as the sign binding in
-  `01-abuse-resistance.md`? Excluding a foreign socket only hides one
+* Should `exclude_socket_id`, if it is added, require that the socket was
+  opened with the calling key? Excluding a foreign socket only hides one
   delivery from it, so the risk is low.
-* Should `published` be sent before or after the broadcast loop finishes?
-  After is simpler to reason about; before reduces ack latency on large
-  channels under `--fanout=per-conn`.

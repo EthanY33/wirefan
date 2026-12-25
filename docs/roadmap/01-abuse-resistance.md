@@ -1,6 +1,7 @@
 # 01. Abuse resistance
 
-Epic label: `epic:abuse-resistance`. Tracking issue: [#95](https://github.com/EthanY33/wirefan/issues/95). Milestone: v1.1. Estimate: 24 h.
+Epic label: `epic:abuse-resistance`. Estimate: 24 h, of which 9 h shipped
+in v1.1 and 15 h are not scheduled.
 
 ## Goal
 
@@ -9,81 +10,113 @@ public, keyed demo attracts, without changing behavior for well-behaved
 clients:
 
 1. One source IP on a shared key cannot starve other IPs on that key.
+   Shipped in v1.1 as a limit that an operator turns on.
 2. `/v1/auth/sign` cannot be used as an unthrottled credential oracle, and
-   only mints tokens a real subscribe could use.
+   only mints tokens a real subscribe could use. Not scheduled.
 3. The demo VM's SSH, fail2ban, connection limits and systemd sandbox are
-   captured in the repository and reproducible.
+   captured in the repository and reproducible. The sandbox shipped in
+   v1.1. The rest is not scheduled.
 
 ## Current state
 
-* **Shared per-key bucket.** `internal/conn/handler.go: handlePublish`
-  (around lines 226-232) and `allowControl` (around lines 252-258) charge
-  the per-conn bucket and then `c.rateLimit.Allow(c.apiKeyID)`. The per-key
-  limiter is one `ratelimit.New(100, 200, time.Hour)` in
-  `cmd/wirefan/main.go: run`, shared by every connection opened with that
-  key. On the demo, every visitor uses the same public key id, so a single
-  visitor publishing at the per-conn limit across a few sockets drains the
-  key's 100/s budget and everyone else gets `RATE_LIMITED`.
-* **Client IP is known but not passed down.** `internal/server/upgrade.go`
-  computes `ipCapKey(clientIP(r, trustedProxies))` for the per-IP connection
-  cap (around line 275), but `conn.Run` (`internal/conn/conn.go:169`) and
-  `conn.Deps` carry no address.
-* **Sign is unthrottled.** `internal/server/rest.go: sign` (lines 166-205)
-  runs `store.LookupKey` and a constant-time secret compare per request on
-  the public listener with no limiter. `internal/metrics/prom.go`
+* **One budget per key, with an optional limit per address inside it.**
+  `internal/conn/handler.go: handlePublish` and `allowControl` charge the
+  per-conn bucket and then, in `allowKey`, the bucket of the client address
+  on that key and the bucket of the key. The address bucket is off unless
+  `WIREFAN_KEY_IP_RATE` is set. Without it, a single visitor publishing at
+  the per-conn limit across a few sockets drains the budget of a key that
+  many people share, and everyone else gets `RATE_LIMITED`.
+* **Sign is unthrottled.** `internal/server/rest.go: authKey`, which `sign`
+  and `publish` share, runs `store.LookupKey` and a constant-time secret
+  compare per request on the public listener with no limiter. A failed
+  login there is neither logged nor counted. `internal/metrics/prom.go`
   `AuthFails` counts only failed subscribe tokens.
 * **Sign does not check the socket.** `sign` checks only that `socket_id`
-  parses as a ULID. `docs/DESIGN.md` section 5.3 (lines 599-607) states that
-  it does not check the socket belongs to a connection opened with the
-  calling key. `internal/hub/hub.go` tracks conns in a set keyed by the conn
-  (`trackedConn`, lines 13-21) with no socket id accessor or index;
-  `conn.Conn` holds `socketID` (`internal/conn/conn.go:57`).
-* **Host hardening is not in the repo.** `deploy/demo/` holds only
-  `egress-guard`, `egress-guard.service`, `egress-guard.timer` and
-  `egress-shape.service`. `docs/DEPLOY.md` (around line 125) opens `22/tcp`
-  with ufw. Nothing captures sshd settings, fail2ban or host-level
+  parses as a ULID. `docs/PROTOCOL.md` section 4 and `docs/DESIGN.md`
+  section 5.3 state that it does not check the socket belongs to a
+  connection opened with the calling key. `internal/hub/hub.go` tracks conns
+  in a set keyed by the conn (`trackedConn`) with no socket id accessor or
+  index; `conn.Conn` holds `socketID`.
+* **Host hardening is not in the repo.** `deploy/demo/` holds only its
+  README and the egress cap (`egress-guard`, `egress-guard.service`,
+  `egress-guard.timer` and `egress-shape.service`). `docs/DEPLOY.md` asks
+  for a server with SSH key login (section 1) and opens `22/tcp` with ufw
+  (section 3). Nothing captures sshd settings, fail2ban or host-level
   connection limits.
-* **systemd sandbox is partial.** `deploy/wirefan.service` lacks
-  `CapabilityBoundingSet`, `RestrictAddressFamilies`, `SystemCallFilter`,
-  `ProtectClock`, `ProtectKernelLogs`, `ProtectProc`, `ProcSubset`,
-  `UMask`, `StateDirectory`, `TasksMax` and `LimitNOFILE`; the state
-  directory is created by `deploy/provision.sh` and listed under
-  `ReadWritePaths`.
+* **The systemd sandbox is in place.** `deploy/wirefan.service` runs
+  wirefan without capabilities and with a system call filter, and CI runs
+  the unit.
 
-## Proposed design
+## Shipped in v1.1
 
 ### Per-IP sub-limit inside a key
 
-Add a second `ratelimit.Limiter` keyed by `apiKeyID + "|" + ipKey`, where
-`ipKey` is the existing `ipCapKey` output (IPv4 address, or the IPv6 /64).
-The order of checks for publish and control frames becomes:
+[#45](https://github.com/EthanY33/wirefan/issues/45). With
+`WIREFAN_KEY_IP_RATE` set, every client address (an IPv4 address, or an
+IPv6 /64) may use only that much of a key's budget. Publish and control
+frames pass the buckets in the planned order:
 
 ```
 per-conn bucket  ->  per-(key, IP) bucket  ->  shared per-key bucket
 ```
 
-A frame refused by an earlier bucket spends nothing from later ones,
-matching the rule in `docs/PROTOCOL.md` section 9. The sub-limit is off by
-default (`WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` unset), so 1.x
-behavior is unchanged; the demo sets it. If the resource-limit flags from
-the operability epic have landed, matching `--key-ip-rate` and
-`--key-ip-burst` flags are added with the env vars as fallbacks.
+A frame refused by an earlier bucket spends nothing from later ones. The
+refused client gets `RATE_LIMITED` with a message of its own.
+`docs/PROTOCOL.md` section 9 has the rules.
 
-`UpgradeHandler.ServeHTTP` already has the IP; it is passed into `conn.Run`
-through a new `Deps`-adjacent argument (or a field on `Conn` set by the
-caller). The same plumbing is reused by the admin kick endpoint in the
-key-management epic.
+Built differently from the plan, or settled while building:
 
-Error code: the over-limit IP receives `RATE_LIMITED`, the same code as the
-shared bucket, with a distinct message (`"too many requests from this
-address for this API key"`). No new code is needed because the client's
-correct reaction (back off) is identical. The refusal is counted in
-`wirefan_rate_limited_total{scope="key_ip"}`; that metric is owned by the
-operability epic and lands first.
+* It is set with the two environment variables only, like
+  `WIREFAN_IP_CAP`. There are no `--key-ip-rate` and `--key-ip-burst`
+  flags. `WIREFAN_KEY_IP_BURST` defaults to twice the rate.
+* The address reaches the conn as `conn.Deps.IPKey`.
+* This item added `wirefan_rate_limited_total` itself, with all three
+  scopes (`conn`, `key_ip` and `key`), instead of waiting for the metrics
+  item.
+* The limit applies to every key, so the rate has to cover the busiest
+  address of any of them. People behind one shared address share a bucket.
+* It limits how many messages an address sends, not how large they are.
+  `--max-frame-bytes` ([04-operability.md](04-operability.md)) limits the
+  size.
+* `POST /v1/publish` draws only on the key's bucket, because an app server
+  sends everything from one address.
+
+`deploy/demo/README.md` has the two values for the public demo and says
+what to check before setting them.
+
+### systemd sandbox
+
+[#47](https://github.com/EthanY33/wirefan/issues/47).
+`deploy/wirefan.service` got the missing directives, a system call filter
+and `StateDirectory=wirefan` with mode 0700. `systemd-analyze security`
+rates it 1.3 instead of 5.8, where lower is better (`docs/DEPLOY.md`, "The
+systemd sandbox").
+
+* `ProcSubset`, `TasksMax` and `LimitNOFILE` were left out. A comment in
+  the unit says why.
+* A system call that the filter blocks fails with `EPERM`. It does not kill
+  the server.
+* The check on a real Ubuntu 24.04 machine runs in CI. The `systemd-unit`
+  job puts the unit under load with a filter that does kill the server, and
+  it fails if the score gets worse.
+* `provision.sh` still creates the state directory. A server that is
+  already set up keeps its old unit until `provision.sh` runs on it again.
+
+## Not scheduled
+
+The issues of these three items are closed. Their design is kept here in
+full, together with what turned up after it was written.
 
 ### Sign endpoint throttling
 
-Reuse `internal/ratelimit.Limiter`:
+Not scheduled ([#44](https://github.com/EthanY33/wirefan/issues/44), 5 h),
+because it would protect little. Key secrets are 32 random bytes
+(`internal/auth/keys.go`), so guessing one is not practical. The admin
+listener is on loopback by default. And `/v1/connect` does the same key
+lookup with no limit, before its per-IP cap, so a limit on sign alone would
+not protect the key store.
+
+The design reuses `internal/ratelimit.Limiter`:
 
 * **Failure limiter** keyed by client IP (`clientIP` and `trustedProxies`
   moved from `upgrade.go` into a small shared helper in `internal/server`).
@@ -95,11 +128,38 @@ Reuse `internal/ratelimit.Limiter`:
 
 A throttled request gets `429 Too Many Requests` with `Retry-After`. Counter
 `wirefan_sign_requests_total{result="ok|bad_credentials|bad_request|throttled"}`
-is added by this issue (the operability metrics issue does not add it).
+is part of this item. Nothing else adds it, so until then failed sign
+requests stay invisible to an operator.
+
+What to know before building it:
+
+* `POST /v1/publish` is newer than this design and checks the same
+  credentials. The failure limiter has to cover it too, which it does if it
+  sits in `authKey`.
+* `internal/store/sqlite.go: NewSQLite` sets no limit on the number of
+  SQLite connections, so a flood of key lookups on any public endpoint can
+  open many at once. This has not been measured. A `SetMaxOpenConns` call
+  there would cover all of them better than this limiter does.
+* An operator who sets a weak `WIREFAN_ADMIN_TOKEN` and also exposes the
+  admin listener has no protection against guessing today. `docs/DEPLOY.md`
+  section 9 says not to open that port to the internet. Each failed admin
+  login writes one `admin.auth_failed` line, and only the journal's own rate
+  limit (`LogRateLimitBurst` in `deploy/wirefan.service`) bounds how many.
 
 ### Sign socket binding
 
-Add a socket-id index to the Hub:
+Not scheduled ([#43](https://github.com/EthanY33/wirefan/issues/43), 4 h),
+because the checks would not stop a leaked secret from being used. Key ids
+are public and channels are shared by all keys (`docs/PROTOCOL.md` section
+6), so whoever holds a secret can open a socket with that same key and pass
+both checks. A token for a closed socket is already useless, because every
+connection gets a new id. What stops a leak is a new secret with `grace=0`,
+or revoking the key (`docs/DEPLOY.md`, "Replace the secret of a key").
+`docs/PROTOCOL.md` section 4 documents today's behavior, and 1.x keeps what
+it documents. If keys ever become a boundary between tenants, this check
+matters and should be reopened.
+
+The design adds a socket-id index to the Hub:
 
 ```go
 // in internal/hub/hub.go
@@ -129,13 +189,29 @@ verification:
    deployments may let browsers connect with one public key while an app
    server signs with another key, which 1.0 permits. Refusing that by
    default would change the meaning of a documented endpoint, so in 1.x it
-   is opt-in and the demo enables it. Making it the default is recorded as
-   a 2.0 candidate.
+   is opt-in, and the demo would turn it on.
+
+What to know before building it:
+
+* Signing for another key's socket is now the recommended setup.
+  `docs/DEPLOY.md` ("A key that can only listen") has the page connect with
+  a key that may only listen, while the app server signs with its own key.
+  The second check can therefore only ever be an option. An earlier version
+  of this plan named it as a default for 2.0. That would break this setup,
+  so it is no longer a candidate.
+* The kick endpoint in [03-key-management.md](03-key-management.md) does
+  not need this index. It can scan the conn set, as `Hub.CloseKey` does.
 
 ### Demo host hardening
 
-New idempotent script `deploy/demo/ssh-hardening.sh`, written in the style
-of `deploy/provision.sh`:
+Not scheduled ([#46](https://github.com/EthanY33/wirefan/issues/46), 6 h),
+because it covers a single server, adds fail2ban and nftables rules to
+maintain, and no abuse has been seen that calls for them. The demo already
+caps connections per address (`WIREFAN_IP_CAP=60`) and outgoing traffic
+(`deploy/demo/README.md`).
+
+The design is a new idempotent script `deploy/demo/ssh-hardening.sh`,
+written in the style of `deploy/provision.sh`:
 
 * `/etc/ssh/sshd_config.d/50-wirefan.conf`: `PasswordAuthentication no`,
   `PermitRootLogin no`, `KbdInteractiveAuthentication no`, `MaxAuthTries 3`,
@@ -150,31 +226,37 @@ of `deploy/provision.sh`:
 * Documentation of the GCP option to replace public 22 with an IAP-only
   firewall rule (source `35.235.240.0/20`) and its convenience cost.
 
-Explicit non-goal, stated in `deploy/demo/README.md`: none of this stops a
-distributed flood that saturates the VM's network link.
+Explicit non-goal, to be stated in `deploy/demo/README.md`: none of this
+stops a distributed flood that saturates the VM's network link.
 
-### systemd sandbox
+What to know before building it:
 
-Add the missing directives to `deploy/wirefan.service`, switch the state
-directory to `StateDirectory=wirefan` (with `provision.sh` keeping existing
-ownership on upgrade), and record `systemd-analyze security wirefan.service`
-before and after in `docs/DEPLOY.md`. `SystemCallFilter=@system-service`
-must be validated against the cgo SQLite driver and the Go runtime on a
-real Ubuntu 24.04 VM, since a missing syscall shows up as `SIGSYS`.
+* A mistake locks the operator out of the server. Keep a second SSH session
+  open while applying it, write down beforehand how to roll it back, and
+  try the script on a throwaway VM first.
+* `deploy/Caddyfile` has no `log` directive, so the second fail2ban jail has
+  no access log to read until one is added.
+* The repository cannot show how sshd is set up on the live demo. On the
+  server, `sudo sshd -T | grep -E 'passwordauthentication|permitrootlogin'`
+  does. If password login turns out to be on, turn it off directly. That
+  does not need this item.
+* The shellcheck step in `.github/workflows/ci.yml` covers `scripts/*.sh`,
+  `deploy/*.sh` and two files by name. A script in `deploy/demo/` has to be
+  added to that list.
 
 ## Protocol and API changes
 
-| Surface | Change | Default |
-| ------- | ------ | ------- |
-| Env `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST` | New | unset (off) |
-| Env `WIREFAN_SIGN_RATE`, `WIREFAN_SIGN_BURST` | New | unset (unlimited) |
-| Flag `--sign-same-key-only` | New | off |
-| `POST /v1/auth/sign` | `400` for a socket id that is not live; `429` with `Retry-After` when throttled; `403` for a cross-key socket when `--sign-same-key-only` is set | |
-| Admin `/v1/keys*` | `429` after repeated failed admin auth from one IP | |
-| Metric `wirefan_sign_requests_total{result}` | New | |
-| Metric `wirefan_rate_limited_total{scope="key_ip"}` | New label value | |
+| Surface | Change | Default | Status |
+| ------- | ------ | ------- | ------ |
+| Env `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST` | New | unset (off) | v1.1 |
+| Metric `wirefan_rate_limited_total{scope, op}` | New, with the scope `key_ip` | | v1.1 |
+| Env `WIREFAN_SIGN_RATE`, `WIREFAN_SIGN_BURST` | New | unset (unlimited) | not scheduled |
+| Flag `--sign-same-key-only` | New | off | not scheduled |
+| `POST /v1/auth/sign` | `400` for a socket id that is not live; `429` with `Retry-After` when throttled; `403` for a cross-key socket when `--sign-same-key-only` is set | | not scheduled |
+| Admin `/v1/keys*` | `429` after repeated failed admin auth from one IP | | not scheduled |
+| Metric `wirefan_sign_requests_total{result}` | New | | not scheduled |
 
-Example of the per-IP refusal, same shape as today's `RATE_LIMITED`:
+Example of the per-IP refusal, same shape as every `RATE_LIMITED`:
 
 ```json
 {
@@ -189,29 +271,37 @@ Example of the per-IP refusal, same shape as today's `RATE_LIMITED`:
 ## Compatibility impact
 
 All additions are allowed in a 1.x minor by `docs/COMPATIBILITY.md`: new
-env vars, a new flag, a new metric and label value. The new sign responses
-cover conditions in which no legitimate app server can be: a socket that is
-not live, a flood of bad credentials, an operator-configured rate. The
-cross-key refusal, which a legitimate deployment could hit, is opt-in.
-
-2.0 candidate: make `--sign-same-key-only` the default.
+env vars, a new flag, a new metric and label value. The sign responses that
+are not scheduled cover conditions in which no legitimate app server can
+be: a socket that is not live, a flood of bad credentials, an
+operator-configured rate. The cross-key refusal, which a legitimate
+deployment does hit, has to stay opt-in.
 
 ## Task breakdown
 
-| Order | Issue | Est. |
-| ----- | ----- | ---- |
-| 1 | [#43](https://github.com/EthanY33/wirefan/issues/43) | 4 h |
-| 2 | [#44](https://github.com/EthanY33/wirefan/issues/44) | 5 h |
-| 3 | [#45](https://github.com/EthanY33/wirefan/issues/45) | 6 h |
-| 4 | [#47](https://github.com/EthanY33/wirefan/issues/47) | 3 h |
-| 5 | [#46](https://github.com/EthanY33/wirefan/issues/46) | 6 h |
+| Order | Issue | Est. | Status |
+| ----- | ----- | ---- | ------ |
+| 1 | [#43](https://github.com/EthanY33/wirefan/issues/43) Sign socket binding | 4 h | not scheduled |
+| 2 | [#44](https://github.com/EthanY33/wirefan/issues/44) Sign endpoint throttling | 5 h | not scheduled |
+| 3 | [#45](https://github.com/EthanY33/wirefan/issues/45) Per-IP sub-limit inside a key | 6 h | v1.1 |
+| 4 | [#47](https://github.com/EthanY33/wirefan/issues/47) systemd sandbox | 3 h | v1.1 |
+| 5 | [#46](https://github.com/EthanY33/wirefan/issues/46) Demo host hardening | 6 h | not scheduled |
 
-Dependencies: issue 3 uses `wirefan_rate_limited_total` from
-[#51](https://github.com/EthanY33/wirefan/issues/51).
-Issue 1's Hub socket index is reused by the admin kick endpoint in
-`03-key-management.md`; issue 3's IP plumbing is reused by the same issue.
+None of the three that are left depends on another. The kick endpoint in
+[03-key-management.md](03-key-management.md) can use the address that #45
+passes to the conn.
 
 ## Test plan
+
+Shipped with v1.1:
+
+* Per-IP sub-limit: `TestOneAddressCannotStarveSharedKey` and
+  `TestAddressRefusalSpendsNoKeyBudget` in `internal/conn`,
+  `TestKeyIPLimitCountsIPv6By64` in `internal/server`, and
+  `TestParseKeyIPLimit` and `TestKeyIPLimitReachesConns` in `cmd/wirefan`.
+* Sandbox: the `systemd-unit` job in `.github/workflows/ci.yml`.
+
+For the items that are not scheduled:
 
 * `internal/hub`: `LookupSocket` returns the key for a live socket, and
   nothing after `Remove`; concurrent `Add`/`Remove`/`LookupSocket` under
@@ -222,24 +312,23 @@ Issue 1's Hub socket index is reused by the admin kick endpoint in
 * Sign throttling: 25 bad-credential requests from one IP produce 429 with
   `Retry-After`; requests from another IP are unaffected; X-Forwarded-For
   is honored only from `WIREFAN_TRUSTED_PROXIES`.
-* Per-IP sub-limit: two simulated IPs on one key; IP A floods past its
-  sub-limit and receives `RATE_LIMITED`, IP B keeps publishing. With the
-  sub-limit unset, the existing handler tests pass unchanged. IPv6
-  addresses in one /64 share a bucket.
 * `internal/server/leak_test.go` still passes; limiter maps are bounded by
   the existing ttl eviction.
 * Host: `sshd -t` passes before reload; password and root SSH fail on a
   rebuilt test VM; fail2ban bans after repeated failures; a single-IP
-  `cmd/loadtest` run at the documented cap is not dropped by nftables; no
-  `SIGSYS` in the journal during a short load run under the new unit.
+  `cmd/loadtest` run at the documented cap is not dropped by nftables.
+
+## Known gaps
+
+* CI runs the systemd unit on amd64 only. On arm64 the filter could block a
+  system call that nobody has seen fail. `docs/DEPLOY.md` ("The systemd
+  sandbox") says how to turn the filter off.
 
 ## Open questions
 
 * Should the per-IP sub-limit default to a fraction of the key budget
   (for example half) once it has run on the demo for a while, instead of
   off? That would be a change of default and so waits for 2.0.
-* Is there a deployment that relies on cross-key signing? If none is
-  reported before 2.0, the default flips there.
 * IAP-only SSH removes direct access from a laptop without `gcloud`. Keep
   public 22 with fail2ban as the documented default and IAP as an option,
   or the reverse?
