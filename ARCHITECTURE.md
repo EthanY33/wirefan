@@ -338,9 +338,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `cmd/wirefan/main_test.go`: flag parsing, `--version`, boot and clean
   exit, SQLite keys surviving a restart.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process
-  against a real upgrade handler and checks its exit codes 0, 2, 3, 5 and 7
-  and its `SUMMARY` line. Also checks that a blocked publisher catches up
-  without skipping a publish.
+  against a real upgrade handler and checks its exit codes 0, 2, 3, 5, 6
+  and 7 and its `SUMMARY` line. Also checks that a blocked publisher catches
+  up without skipping a publish.
 - `cmd/loadtest/hist_test.go`: the load generator's latency histogram against
   an exact sort of a million samples.
 - `clients/js/test/`: unit tests plus an end-to-end suite against a real
@@ -379,7 +379,7 @@ Make targets:
 | `make lint`     | `golangci-lint run`                                      |
 | `make clean`    | `rm -rf bin/`                                            |
 | `make loadtest` | builds `bin/loadtest`                                    |
-| `make bench-image` | `docker build -f deploy/Dockerfile -t wirefan:bench .` |
+| `make bench-image` | `docker build -f deploy/Dockerfile --build-arg VERSION=$(VERSION) -t wirefan:bench .` |
 | `make bench`    | builds `bin/loadtest` and the `wirefan:bench` image, then runs `scripts/bench.sh` (needs Docker and bash) |
 | `make release-local` | in a `golang:1.26.12-bookworm` container, builds `dist/wirefan_$(VERSION)_linux_amd64` and `_linux_arm64` (cgo, arm64 cross-compiled) plus `dist/SHA256SUMS`; pass `VERSION=vX.Y.Z` for release names |
 | `make docs-sync`| prints reminders to keep ARCHITECTURE / DESIGN / PROTOCOL aligned |

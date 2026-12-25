@@ -20,7 +20,8 @@
 //     when any established connection (publisher or subscriber) died before
 //     the duration elapsed, when the run produced zero throughput, or when
 //     the server rejected messages. Harness scripts treat nonzero as "do not
-//     publish".
+//     publish". With --publishers=0 the conns only subscribe and idle, so zero
+//     throughput is expected and not a failure.
 //
 // Publisher selection is deterministic (Bresenham over the within-key index)
 // so every key group carries the same publisher fraction; random selection
@@ -54,7 +55,7 @@ var (
 	rate       = flag.Float64("rate", 10, "msg/s per publishing connection")
 	duration   = flag.Duration("dur", 30*time.Second, "test duration")
 	rampUp     = flag.Duration("rampup", 5*time.Second, "ramp up dial spread")
-	publishers = flag.Float64("publishers", 0.5, "fraction of conns that publish (0..1)")
+	publishers = flag.Float64("publishers", 0.5, "fraction of conns that publish (0..1); with 0 they only subscribe and idle")
 )
 
 // counters aggregates run-wide tallies. All fields are atomics because every
@@ -257,7 +258,7 @@ func report(ctrs *counters, lat *latencyHist) {
 	case errTotal > 0:
 		fmt.Fprintln(os.Stderr, "FAIL: server rejected messages (see error counts); not a clean run")
 		os.Exit(5)
-	case recvN == 0:
+	case *publishers != 0 && recvN == 0:
 		fmt.Fprintln(os.Stderr, "FAIL: zero messages received; not a clean run")
 		os.Exit(6)
 	}

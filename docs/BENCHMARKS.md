@@ -4,8 +4,10 @@ Every number in the result tables comes from a committed raw file under
 [`results/`](../results/). Each results row links the exact file it was read
 from. Nothing in the tables is estimated or extrapolated; values are rounded
 to the precision shown. The Environment table is different: the Docker, Go
-and host details in it were recorded by hand, and no raw file records them
-or the server's git commit.
+and host details in it were recorded by hand, and no raw file behind these
+tables records them or the server's git commit. The current harness writes
+the server's `--version` line into each raw file, which names the commit and
+the Go version.
 
 ## Environment
 
@@ -232,11 +234,44 @@ profiled repetition's numbers are not in the tables). Rendered with
 Raw protobuf profiles: [`results/per-conn-sync-map-c500-cpu.pb.gz`](../results/per-conn-sync-map-c500-cpu.pb.gz),
 [`results/per-conn-sync-map-c500-heap.pb.gz`](../results/per-conn-sync-map-c500-heap.pb.gz).
 
+## Idle connections
+
+No result is published yet. This section says how to measure one.
+
+With `PUBLISHERS=0`, `scripts/bench.sh` measures what an open connection
+costs in memory instead of throughput. Every connection subscribes to a
+channel and then stays open without publishing. The script reads the
+server's own metrics before the load, and again when all connections have
+been open for 10 seconds. Each reading is a `MEMORY` line in the raw file.
+The `IDLE_PER_CONN` line is the difference divided by the number of
+connections: resident memory, heap in use, stack in use and goroutines.
+
+```
+PUBLISHERS=0 CONNS=1000  CHANNELS=100  RAMPUP=10s DURATION=40s KEYS_PER_CONNS=100 MEMORY=1g REPS=1 CELLS=per-conn/sync-map RUN_TAG=-idle bash scripts/bench.sh
+PUBLISHERS=0 CONNS=5000  CHANNELS=500  RAMPUP=20s DURATION=60s KEYS_PER_CONNS=100 MEMORY=1g REPS=1 CELLS=per-conn/sync-map RUN_TAG=-idle bash scripts/bench.sh
+PUBLISHERS=0 CONNS=10000 CHANNELS=1000 RAMPUP=30s DURATION=90s KEYS_PER_CONNS=100 MEMORY=1g REPS=1 CELLS=per-conn/sync-map RUN_TAG=-idle bash scripts/bench.sh
+```
+
+Memory per connection does not depend on how fast the CPU is. Unlike the
+tables above, it can therefore be measured on a busy PC or a shared CI
+runner.
+
+- The result holds for the default send queue of 256 frames, and for wirefan
+  alone. A proxy in front of it holds the same connections, and its memory
+  comes on top.
+- `DURATION` has to outlast `RAMPUP` by well over 10 seconds. Otherwise the
+  connections are never all open for long enough, and the run fails.
+- Keep `KEYS_PER_CONNS` at 100 or less. Every subscribe counts against the
+  rate limit of its API key, which allows a burst of 200.
+- Windows has about 16,000 ports for outgoing connections, so run the largest
+  scale on its own there.
+- Git ignores `results/`. Add a raw file with `git add -f`.
+
 ## Reproducing
 
 ```
 go build -o bin/loadtest ./cmd/loadtest        # bin/loadtest.exe on Windows
-docker build -f deploy/Dockerfile -t wirefan:bench .
+docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 bash scripts/bench.sh                          # defaults: CONNS=1000 CHANNELS=100 RATE=10, all four cells
 ```
 
@@ -256,11 +291,12 @@ CONNS=500  CHANNELS=50  RATE=10  REPS=3 DURATION=30s CELLS="per-conn/sync-map" b
 `scripts/bench.sh` fails hard on any server death, mint failure, dial or
 subscribe failure, mid-run disconnect (publisher or subscriber), server
 error frame, client/server publish-count mismatch, nonzero
-slow-consumer drop counter, or zero-throughput cell. The exact docker
-invocation and key-pool size are recorded in every `results/*.txt`
-file; the drop-counter and GOMAXPROCS lines appear in files produced by
-the current harness, including the four `*-dropcheck-rep1.txt`
-verification files that cover every published scale.
+slow-consumer drop counter, or zero-throughput cell (unless
+`PUBLISHERS=0`). The exact docker invocation and key-pool size are
+recorded in every `results/*.txt` file; the drop-counter and GOMAXPROCS
+lines appear in files produced by the current harness, including the four
+`*-dropcheck-rep1.txt` verification files that cover every published
+scale.
 
 Release binaries are also built for linux/arm64, but no ARM numbers exist
 yet; an ARM row may be added later.

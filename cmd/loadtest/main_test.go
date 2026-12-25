@@ -51,6 +51,11 @@ type testServer struct {
 
 func startServer(t *testing.T, keys int, rl *ratelimit.Limiter) *testServer {
 	t.Helper()
+	return startServerWith(t, keys, rl, fanout.NewPerConn())
+}
+
+func startServerWith(t *testing.T, keys int, rl *ratelimit.Limiter, f fanout.Fanout) *testServer {
+	t.Helper()
 	t.Cleanup(rl.Close)
 	s := &testServer{hub: hub.New()}
 	st := store.NewMemory()
@@ -66,7 +71,7 @@ func startServer(t *testing.T, keys int, rl *ratelimit.Limiter) *testServer {
 		AllowedOrigins: []string{"*"},
 		Registry:       registry.NewSyncMap(),
 		SigningSecret:  "test-signing-secret",
-		Fanout:         fanout.NewPerConn(),
+		Fanout:         f,
 		RateLimit:      rl,
 		Policy:         conn.PolicyDisconnect{},
 		Hub:            s.hub,
@@ -216,6 +221,27 @@ func TestRefusedMessagesExit5(t *testing.T) {
 	s := startServer(t, 1, ratelimit.New(0, 2, time.Hour))
 	r := s.loadtest(t, s.keys, "--conns=1", "--channels=1", "--publishers=1", "--rate=50", "--dur=2s", "--rampup=0s")
 	r.check(t, 5, "connected=1 dial_failed=0 sub_failed=0 died_early=0 sent>0 recv>0 server_errors>0")
+}
+
+// noFanout accepts every publish and delivers none.
+type noFanout struct{}
+
+func (noFanout) Broadcast(context.Context, *registry.Channel, []byte) {}
+func (noFanout) Close() error                                         { return nil }
+
+func TestNothingReceivedExits6(t *testing.T) {
+	t.Parallel()
+	s := startServerWith(t, 1, ratelimit.New(100, 200, time.Hour), noFanout{})
+	r := s.loadtest(t, s.keys, "--conns=1", "--channels=1", "--publishers=1", "--rate=20", "--dur=2s", "--rampup=0s")
+	r.check(t, 6, "connected=1 died_early=0 sent>0 recv=0 server_errors=0")
+}
+
+// Without publishers there is nothing to receive, so that is no failure.
+func TestIdleRunExits0(t *testing.T) {
+	t.Parallel()
+	s := startServer(t, 1, ratelimit.New(100, 200, time.Hour))
+	r := s.loadtest(t, s.keys, "--conns=4", "--channels=2", "--publishers=0", "--dur=1s", "--rampup=0s")
+	r.check(t, 0, "attempted=4 connected=4 dial_failed=0 sub_failed=0 died_early=0 sent=0 recv=0 server_errors=0")
 }
 
 // Two of the four conns publish and two only subscribe. All four have to be

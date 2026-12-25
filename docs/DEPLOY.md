@@ -28,9 +28,13 @@ You need a plain Linux box where a systemd service can run indefinitely.
 A single-vCPU VPS is enough to start: `docs/BENCHMARKS.md` records
 measured behavior with the server capped at one CPU of quota
 (`docker run --cpus=1`). Those runs set a generous 6 GB memory limit,
-so they say nothing about how little memory wirefan needs, and this
-runbook makes no memory-sizing claim; the smallest tier your provider
-sells is the natural starting point.
+so they say nothing about how little memory wirefan needs. What an idle
+connection costs has not been published yet;
+[Idle connections](BENCHMARKS.md#idle-connections) has the commands that
+measure it. Caddy holds a TLS connection for each of the same clients on
+the same box, and its memory comes on top and is not part of that
+measurement. The smallest tier your provider sells is the natural
+starting point.
 
 Three facts the whole runbook leans on:
 

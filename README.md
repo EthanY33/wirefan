@@ -234,7 +234,7 @@ row:
 
 ```bash
 go build -o bin/loadtest ./cmd/loadtest
-docker build -f deploy/Dockerfile -t wirefan:bench .
+docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 CONNS=500 CHANNELS=50 RATE=10 REPS=3 DURATION=30s CELLS="per-conn/sync-map" RUN_TAG=-repro bash scripts/bench.sh
 ```
 
