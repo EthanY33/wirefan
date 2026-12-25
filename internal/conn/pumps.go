@@ -2,15 +2,23 @@ package conn
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/coder/websocket"
 )
 
+// overdue reports whether a library call failed because its time was up. That is
+// the deadline of ctx, whatever error the library made of it, or the 5 s the
+// library itself gives every control frame, which only the error shows.
+func overdue(ctx context.Context, err error) bool {
+	return err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded))
+}
+
 func (c *Conn) writePump(ctx context.Context) error {
-	// Read the keepalive vars once so a test that shortens them cannot race
-	// a pump that is already running.
-	interval, wait := pingInterval, pongWait
+	// Read the timer vars once so a test that shortens them cannot race a pump
+	// that is already running.
+	interval, wait, deadline := pingInterval, pongWait, writeDeadline
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -41,10 +49,13 @@ func (c *Conn) writePump(ctx context.Context) error {
 				return c.ws.Close(websocket.StatusNormalClosure, "")
 			}
 			c.send.release(msg)
-			wctx, cancel := context.WithTimeout(ctx, writeDeadline)
+			wctx, cancel := context.WithTimeout(ctx, deadline)
 			err := c.ws.Write(wctx, websocket.MessageText, msg)
 			cancel()
 			if err != nil {
+				if overdue(wctx, err) {
+					c.setCloseCause("write_timeout")
+				}
 				return err
 			}
 		case <-ticker.C:
@@ -58,7 +69,11 @@ func (c *Conn) writePump(ctx context.Context) error {
 			go func() {
 				pctx, cancel := context.WithTimeout(pingCtx, wait)
 				defer cancel()
-				pong <- c.ws.Ping(pctx)
+				err := c.ws.Ping(pctx)
+				if overdue(pctx, err) {
+					c.setCloseCause("liveness")
+				}
+				pong <- err
 			}()
 		case err := <-pong:
 			pinging = false
@@ -82,6 +97,14 @@ func (c *Conn) readPump(ctx context.Context) error {
 	for {
 		typ, raw, err := c.ws.Read(ctx)
 		if err != nil {
+			switch {
+			case errors.Is(err, websocket.ErrMessageTooBig):
+				c.setCloseCause("message_too_big")
+			case overdue(ctx, err):
+				// Read itself has no deadline. What ran out is the time to answer
+				// a ping from a client that has stopped taking data.
+				c.setCloseCause("write_timeout")
+			}
 			return err
 		}
 		if typ == websocket.MessageBinary {

@@ -77,6 +77,10 @@ var (
 		Name: "wirefan_rate_limited_total",
 		Help: "Requests refused by a rate limit, by whose limit it was (scope: conn for one connection, key_ip for one client address on one API key, key for a whole API key) and what was refused (op: publish, or control for subscribe and unsubscribe).",
 	}, []string{"scope", "op"})
+	ConnClosed = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "wirefan_conn_closed_total",
+		Help: "WebSocket connections that have ended, by reason (client: the client closed it, its connection broke or it broke the protocol; message_too_big: it sent a message over the size limit; slow_consumer: its send buffer was full; key_revoked: its API key was revoked; shutdown: the server was stopping; liveness: no answer to a ping in time; write_timeout: it stopped taking data).",
+	}, []string{"reason"})
 )
 
 // readValue extracts the current value from a gauge or counter collector by
@@ -156,6 +160,7 @@ func realRegister() {
 		UpgradeRej,
 		AuthFails,
 		RateLimited,
+		ConnClosed,
 	)
 	// Expose every series at 0 from the start. A series that first shows up
 	// with its first event is already at 1 by then, so rate() misses that event.
@@ -163,5 +168,11 @@ func realRegister() {
 		for _, op := range []string{"publish", "control"} {
 			RateLimited.WithLabelValues(scope, op)
 		}
+	}
+	for _, reason := range []string{"client", "message_too_big", "slow_consumer", "key_revoked", "shutdown", "liveness", "write_timeout"} {
+		ConnClosed.WithLabelValues(reason)
+	}
+	for _, reason := range []string{"bad_key", "store_error", "phantom_cap", "draining"} {
+		UpgradeRej.WithLabelValues(reason)
 	}
 }

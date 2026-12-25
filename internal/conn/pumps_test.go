@@ -31,6 +31,15 @@ func setKeepalive(t *testing.T, interval, wait time.Duration) {
 	t.Cleanup(func() { pingInterval, pongWait = oldInterval, oldWait })
 }
 
+// setWriteDeadline shortens writeDeadline for one test. Call it before
+// dialing, as with setKeepalive.
+func setWriteDeadline(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := writeDeadline
+	writeDeadline = d
+	t.Cleanup(func() { writeDeadline = old })
+}
+
 // setCloseHandshakeTimeout shortens closeHandshakeTimeout for one test. Call
 // it before dialing: Run reads it once, when it starts.
 func setCloseHandshakeTimeout(t *testing.T, d time.Duration) {

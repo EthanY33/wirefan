@@ -151,7 +151,8 @@ numbers do not).
    queues the `connected` hello frame, then spawns `writePump` and
    `readPump` (`internal/conn/pumps.go`). When a pump returns, or a
    slow-consumer close fires (step 11), Run stops both pumps, closes the
-   socket and unsubscribes the conn from every channel.
+   socket, unsubscribes the conn from every channel and counts why it
+   ended (`closeReason`).
 
 **Subscribe / publish.**
 
@@ -236,6 +237,7 @@ only counters end in `_total`.
 | `wirefan_upgrade_rejected_total{reason}` | counter | `internal/server/upgrade.go: ServeHTTP` (`bad_key`, `store_error`, `phantom_cap`, `draining`) |
 | `wirefan_auth_failures_total` | counter | `internal/conn/handler.go: handleSubscribe` |
 | `wirefan_rate_limited_total{scope, op}` | counter | `internal/conn/handler.go: sendRateLimited` (`conn`, `key_ip`, `key`; `publish`, `control`) |
+| `wirefan_conn_closed_total{reason}` | counter | `internal/conn/conn.go: Run`, from the first `setCloseCause` call (`message_too_big`, `slow_consumer`, `key_revoked`, `shutdown`, `liveness`, `write_timeout`), or `client` without one |
 
 `metrics.SnapshotBasic` reads the same collectors for the
 `_wirefan-stats` payload.
@@ -285,6 +287,7 @@ only counters end in `_total`.
 | Add an admin REST endpoint          | `internal/server/rest.go: RestHandler.RegisterAdmin` (wrap it in `requireAdmin`) |
 | Modify shutdown behavior            | `internal/server/server.go: Server.Run` + `internal/hub/hub.go: Drain` |
 | Modify what a key revoke does       | `internal/server/rest.go: revoke` + `internal/hub/hub.go: CloseKey` |
+| Add a reason for the server to close a conn | `internal/conn/conn.go: closeCauses`, `internal/metrics/prom.go: realRegister`; the reasons are listed in `docs/PROTOCOL.md` §8 and `docs/DEPLOY.md` §9 |
 | Sign HMAC channel tokens            | `internal/auth/token.go` (MAC layout in `macPayload`)  |
 | Edit the demo client UI             | `web/index.html`, `web/client.js`, `web/diagram.js` (live fanout diagram), `web/styles.css`; a new file also goes on the `//go:embed` line in `web/embed.go` |
 | Change the JS client                | `clients/js/src/index.ts`, then `npm run vendor:web` to regenerate `web/wirefan-client.js` (CI fails if it is stale) |
@@ -325,7 +328,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
   messages into `handle` and the rules for every frame that comes out.
 - `internal/conn/metrics_test.go`: each refusal by a rate limit counted
-  once, under the limit that refused it.
+  once, under the limit that refused it, and each ended conn once, under
+  the reason that ended it. One case waits out a 5 s limit inside
+  coder/websocket.
 - `internal/conn/pumps_test.go`: keepalive.
   `TestKeepaliveIdleReaderOutlivesOldCutoff` runs for 65 s at the
   production timers; `-short` skips it.

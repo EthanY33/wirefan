@@ -985,8 +985,21 @@ Three layers: Prometheus metrics, slog logs, and pprof.
     checks)
   - `wirefan_rate_limited_total{scope, op}` (counter: requests a rate
     limit refused. `scope` is whose limit it was, `conn`, `key_ip` or
-    `key`, and `op` is `publish` or `control`. Every series is exposed
-    at 0 from the start, so `rate()` sees the first refusal)
+    `key`, and `op` is `publish` or `control`)
+  - `wirefan_conn_closed_total{reason}` (counter: connections that have
+    ended, one count each, as `client`, `message_too_big`,
+    `slow_consumer`, `key_revoked`, `shutdown`, `liveness` or
+    `write_timeout`. The first cause recorded on the conn wins, because
+    closing it makes both pumps fail as well, and Run counts it after
+    they have returned. No recorded cause means `client`: the client
+    closed it, its TCP connection broke, or it broke the protocol.
+    coder/websocket gives writing a ping, or the answer to one, 5 s of
+    its own; when those run out it is `liveness` for our ping and
+    `write_timeout` for the client's)
+
+  Every series of the last two and of `wirefan_upgrade_rejected_total`
+  is exposed at 0 from the start, so `rate()` sees the first event. No
+  label carries a key id or a client address.
 - **slog**: log calls go through `log/slog`'s default logger. Nothing
   installs a handler, so Go's default applies: text lines on stderr,
   Info level and above. There is no handler or level selection in
@@ -1151,7 +1164,9 @@ candidate for a 1.x minor rather than a 2.0 change:
   values.
 - **Spec metric labels.** `wirefan_upgrade_rejected_total` has no
   `bad_origin` reason, and `wirefan_messages_dropped_total` has no
-  `rate_limit` or `oversize` reason (§11).
+  `rate_limit` or `oversize` reason (§11). Later releases count the last
+  two under other names: `wirefan_rate_limited_total` and
+  `wirefan_conn_closed_total{reason="message_too_big"}`.
 - **Tracing export.** The spec's `--otel-endpoint` flag was never
   added, and the unused hook behind it was removed on purpose for 1.0
   (§11). A wired exporter would still be an addition.

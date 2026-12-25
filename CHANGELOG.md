@@ -56,6 +56,14 @@ exactly what that covers.
 - The metric `wirefan_rate_limited_total` counts the requests that a rate
   limit refused, by whose limit it was (`scope`: `conn`, `key_ip` or `key`)
   and by kind (`op`: `publish` or `control`).
+- The metric `wirefan_conn_closed_total` counts the connections that have
+  ended, by `reason`: `client`, `message_too_big`, `slow_consumer`,
+  `key_revoked`, `shutdown`, `liveness` or `write_timeout`. Section 9 of
+  `docs/DEPLOY.md` explains each one and has three example queries to alert
+  on.
+- Every reason of `wirefan_upgrade_rejected_total` is on `/metrics` from the
+  start, with the value 0, so `rate()` and `increase()` no longer miss the
+  first refusal.
 - `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
   that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
   "Idle connections"; no result is published yet. The raw files of every run

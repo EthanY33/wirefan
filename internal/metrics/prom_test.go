@@ -90,10 +90,6 @@ func TestChannelSourceBacksGaugeAndSnapshot(t *testing.T) {
 // wirefan_channels_total did before the rename.
 func TestExpositionNamesAndHelp(t *testing.T) {
 	Register()
-	// A Vec exposes no family until at least one label combination exists.
-	Dropped.WithLabelValues("slow_consumer")
-	UpgradeRej.WithLabelValues("bad_key")
-
 	fams, err := prometheus.DefaultGatherer.Gather()
 	if err != nil {
 		t.Fatalf("Gather: %v", err)
@@ -114,6 +110,7 @@ func TestExpositionNamesAndHelp(t *testing.T) {
 		"wirefan_upgrade_rejected_total":    dto.MetricType_COUNTER,
 		"wirefan_auth_failures_total":       dto.MetricType_COUNTER,
 		"wirefan_rate_limited_total":        dto.MetricType_COUNTER,
+		"wirefan_conn_closed_total":         dto.MetricType_COUNTER,
 	}
 	for name, typ := range want {
 		f, ok := got[name]
@@ -142,8 +139,16 @@ func TestExpositionNamesAndHelp(t *testing.T) {
 // expose every series from the start. A series that first shows up with its
 // first event is already at 1 by then, so rate() over it misses that event.
 func TestSeriesExposedBeforeFirstEvent(t *testing.T) {
-	Register()
-	fams, err := prometheus.DefaultGatherer.Gather()
+	// The collectors are shared with the other tests, which create series of their
+	// own. Without those, and in an empty registry, this is what startup exposes.
+	for _, vec := range []*prometheus.CounterVec{RateLimited, ConnClosed, UpgradeRej, Dropped} {
+		vec.Reset()
+	}
+	reg, old := prometheus.NewRegistry(), prometheus.DefaultRegisterer
+	prometheus.DefaultRegisterer = reg
+	defer func() { prometheus.DefaultRegisterer = old }()
+	realRegister()
+	fams, err := reg.Gather()
 	if err != nil {
 		t.Fatalf("Gather: %v", err)
 	}
@@ -162,6 +167,13 @@ func TestSeriesExposedBeforeFirstEvent(t *testing.T) {
 		"wirefan_rate_limited_total": {
 			"op=control,scope=conn", "op=control,scope=key", "op=control,scope=key_ip",
 			"op=publish,scope=conn", "op=publish,scope=key", "op=publish,scope=key_ip",
+		},
+		"wirefan_conn_closed_total": {
+			"reason=client", "reason=key_revoked", "reason=liveness", "reason=message_too_big",
+			"reason=shutdown", "reason=slow_consumer", "reason=write_timeout",
+		},
+		"wirefan_upgrade_rejected_total": {
+			"reason=bad_key", "reason=draining", "reason=phantom_cap", "reason=store_error",
 		},
 	} {
 		slices.Sort(got[name])

@@ -558,6 +558,35 @@ client:
   `WIREFAN_KEY_IP_RATE`) or `key` (a whole API key, so every client on
   that key is refused until its budget refills). `op` is `publish`, or
   `control` for a subscribe or unsubscribe.
+- `wirefan_conn_closed_total{reason}` (counter): WebSocket connections
+  that have ended, each counted once, by what ended it:
+  - `client`: the client closed it, its TCP connection broke, or it broke
+    the WebSocket protocol (`1002`).
+  - `message_too_big`: it sent a message over 64 KiB (`1009`).
+  - `slow_consumer`: its send buffer was full (`1008`).
+  - `key_revoked`: its API key was revoked (`1008`).
+  - `shutdown`: the server was stopping (`1001`). A scrape rarely shows
+    it, because `/metrics` goes away right after the last connection.
+  - `liveness`: it did not answer a ping within 10 seconds. A phone that
+    goes to sleep or loses its network without closing usually ends here.
+  - `write_timeout`: it stopped taking data. A message could not be
+    written to it within 10 seconds, or the answer to a ping of its own
+    within 5.
+
+Nothing in this guide installs Prometheus. If you do scrape wirefan, these
+three queries are worth an alert:
+
+```promql
+# A key has used up its budget, so every client on it is being refused.
+sum(increase(wirefan_rate_limited_total{scope="key"}[5m])) > 0
+
+# Subscribers cannot keep up and are disconnected. 10 is only an example:
+# set it above what is normal for your traffic.
+increase(wirefan_conn_closed_total{reason="slow_consumer"}[10m]) > 10
+
+# The API keys cannot be read, so new connections get 503.
+increase(wirefan_upgrade_rejected_total{reason="store_error"}[5m]) > 0
+```
 
 The read-only `_wirefan-stats` channel publishes a subset of these over
 WebSocket every 5 seconds: `connections`, `channels`, `published`

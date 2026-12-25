@@ -20,10 +20,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const (
-	writeDeadline   = 10 * time.Second
-	protocolVersion = "v1"
-)
+const protocolVersion = "v1"
 
 // Send queue bounds (sendQueue). A frame is queued while the queue holds
 // fewer than sendChanSize frames and either fewer than sendUnmeteredFrames
@@ -66,6 +63,10 @@ var (
 	pongWait     = 10 * time.Second
 )
 
+// writeDeadline bounds writing one queued frame to the peer. A frame that takes
+// longer ends the conn. A var so tests can shorten it.
+var writeDeadline = 10 * time.Second
+
 // closeHandshakeTimeout bounds a server-side close handshake (CloseFrame).
 // coder/websocket gives writing the close frame and reading the reply 5 s
 // each, but not discarding the rest of a frame the peer stopped sending
@@ -74,6 +75,16 @@ var (
 // there, so CloseFrame then closes the TCP connection under it. A var so
 // tests can shorten it.
 var closeHandshakeTimeout = 15 * time.Second
+
+// closeCauses maps the reason text of a server-side close (CloseFrame) to the
+// reason wirefan_conn_closed_total counts it under. A text that is missing here
+// is counted as "client", so a new server-side close needs a line here and a
+// series in internal/metrics/prom.go: realRegister.
+var closeCauses = map[string]string{
+	"key revoked":   "key_revoked",
+	"shutdown":      "shutdown",
+	"slow consumer": "slow_consumer",
+}
 
 // ErrSlowConsumer is returned by Conn.Send when the send queue refuses the
 // frame (see sendQueue.offer). Task 15's backpressure policy hooks here.
@@ -98,7 +109,8 @@ type Conn struct {
 	controlRate   *rate.Limiter      // per-conn subscribe/unsubscribe bucket; charged before rateLimit
 	policy        Policy
 	closeReq      chan struct{}
-	cancel        context.CancelFunc // cancels Run's runCtx; see CloseNow
+	cancel        context.CancelFunc     // cancels Run's runCtx; see CloseNow
+	closeCause    atomic.Pointer[string] // why the conn ended; see setCloseCause
 	subs          map[string]*registry.Channel
 	subsMu        sync.Mutex
 	closed        atomic.Bool
@@ -142,6 +154,9 @@ func (c *Conn) APIKeyID() string { return c.apiKeyID }
 // running after closeHandshakeTimeout it closes the TCP connection, which
 // ends the handshake.
 func (c *Conn) CloseFrame(code websocket.StatusCode, reason string) {
+	if cause, ok := closeCauses[reason]; ok {
+		c.setCloseCause(cause)
+	}
 	t := time.AfterFunc(c.closeTimeout, c.closeNetConn)
 	defer t.Stop()
 	_ = c.ws.Close(code, reason)
@@ -166,6 +181,23 @@ func (c *Conn) closeNetConn() {
 	if c.netConn != nil {
 		_ = c.netConn.Close()
 	}
+}
+
+// setCloseCause records why the conn is ending, as a reason of
+// wirefan_conn_closed_total. The first cause wins: what fails after it, such as
+// the pumps once the socket is closed, only follows from it.
+func (c *Conn) setCloseCause(cause string) {
+	c.closeCause.CompareAndSwap(nil, &cause)
+}
+
+// closeReason returns the recorded cause. Without one the conn ended from the
+// client's side: the client closed it, its TCP connection broke or it broke the
+// WebSocket protocol. The answer is final once both pumps have returned.
+func (c *Conn) closeReason() string {
+	if cause := c.closeCause.Load(); cause != nil {
+		return *cause
+	}
+	return "client"
 }
 
 // netConnKey is the context key WithNetConn stores the TCP connection under.
@@ -233,7 +265,12 @@ func Run(ctx context.Context, ws *websocket.Conn, socketID, apiKeyID string, d D
 	c.cancel = cancel
 
 	metrics.Connections.Inc()
-	defer metrics.Connections.Dec()
+	defer func() {
+		// Count the end before the gauge drops, so that whoever sees the conn
+		// gone also finds it counted.
+		metrics.ConnClosed.WithLabelValues(c.closeReason()).Inc()
+		metrics.Connections.Dec()
+	}()
 
 	if ce, ok := d.Hub.Add(c); !ok {
 		// Hub.CloseKey ran for this conn's key after the upgrade looked the
