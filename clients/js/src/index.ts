@@ -1077,10 +1077,15 @@ export class WirefanClient {
    * network returns.
    */
   readonly #onNetworkEvent: NetworkListener = (ev) => {
-    if (this.#reconnectTimer === null) return; // connected, or dialing already
     if (ev.type === "pageshow" && !ev.persisted) return;
     // Without a document, as in a worker, there is nothing to hide.
     if (ev.type === "visibilitychange" && globalThis.document?.visibilityState === "hidden") return;
+    if (this.#reconnectTimer === null) {
+      // Connected, or dialing already. If that dial fails, the backoff and the
+      // count start from the beginning.
+      this.#attempt = 0;
+      return;
+    }
     this.#attempt = 1;
     const now = performance.now();
     const delayMs = Math.max(

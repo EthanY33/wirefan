@@ -1097,7 +1097,46 @@ describe("when the network may be back", () => {
     c.close();
   });
 
-  it("does nothing while it is dialing or connected", async () => {
+  /** Two seconds into the last dial that maxAttempts allows. It gets no answer. */
+  async function lastDial() {
+    const { h, win, c, retries } = await waitingClient({ maxAttempts: 7 });
+    const closed: string[] = [];
+    c.on("closed", (ev) => closed.push(ev.reason));
+    h.onDial = null;
+    await vi.advanceTimersByTimeAsync(15_000 + 2_000);
+    expect(h.sockets).toHaveLength(8);
+    return { h, win, c, retries, closed };
+  }
+
+  it.each([
+    ["online", false],
+    ["visibilitychange", false],
+    ["pageshow", true],
+  ])("starts the count over for %s during a dial, which counts once that dial fails", async (type, persisted) => {
+    const { h, win, c, retries, closed } = await lastDial();
+    win.fire(type, persisted);
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(h.sockets).toHaveLength(8); // no second dial next to the one that is out
+    expect(retries).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1); // the handshake timeout ends that one
+    expect(closed).toEqual([]);
+    expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.sockets).toHaveLength(9);
+    c.close();
+  });
+
+  it("does not start it over during a dial for a page that gets hidden or was not cached", async () => {
+    const { h, win, closed } = await lastDial();
+    vi.stubGlobal("document", { visibilityState: "hidden" });
+    win.fire("visibilitychange");
+    win.fire("pageshow", false);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(closed).toEqual(["exhausted"]);
+    expect(h.sockets).toHaveLength(8);
+  });
+
+  it("neither dials again nor reports anything while it is dialing or connected", async () => {
     const h = new FakeWSHarness();
     h.onDial = null; // the first dial hangs until the test accepts it
     const win = new FakeWindow();
