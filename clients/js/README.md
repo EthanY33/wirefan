@@ -63,23 +63,47 @@ client.close();
 
 ## Private and presence channels
 
-Subscribing to `private-*` or `presence-*` requires a token your app server obtains from wirefan's `POST /v1/auth/sign` (the API key secret must never reach the browser). Provide a callback:
+Subscribing to `private-*` or `presence-*` requires a token. Your app server gets it from wirefan's `POST /v1/auth/sign` after checking that the user may join the channel, and the client fetches it from your app server through a callback.
+
+For the app server, copy [`examples/token-route.mjs`](examples/token-route.mjs), a route with no dependencies. It belongs there because it holds the API key secret, which must never reach the browser. In a Next.js app it becomes a route handler like this:
+
+```js
+// app/wirefan/token/route.js
+import { tokenRoute } from "./token-route.mjs";
+
+export const POST = tokenRoute({
+  url: "https://relay.example.com",
+  keyId: process.env.WIREFAN_KEY_ID, // the key the browser connects with
+  keySecret: process.env.WIREFAN_KEY_SECRET,
+  canJoin: async (request, channel) => {
+    const user = await currentUser(request); // your own login check
+    return user ? channel === `private-user-${user.id}` : false;
+  },
+});
+```
+
+`canJoin` is your access check. Only `true` lets the user in, who can then read the channel and publish on it. For anything else the route answers `403` without asking wirefan. When wirefan gives it no token it answers `502`, with wirefan's status in the body. The same route runs anywhere a route takes a `Request` and returns a `Response`, for example on Bun, Deno or Cloudflare Workers. Express passes `req` and `res` instead, so there, after `express.json()`, call it with `new Request("http://localhost", { method: "POST", headers: req.headers, body: JSON.stringify(req.body) })` and copy the status, headers and body of its answer to `res`.
+
+In the browser, give the client a callback that calls the route:
 
 ```js
 const client = new WirefanClient({
   url: "wss://relay.example.com",
   key: "01...",
   authorize: async ({ socketId, channel }) => {
-    const res = await fetch("/my-backend/wirefan-auth", {
+    const res = await fetch("/wirefan/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ socket_id: socketId, channel }),
+      body: JSON.stringify({ socketId, channel }),
     });
-    const { token } = await res.json();
-    return token;
+    if (res.status === 403) return ""; // wirefan refuses it, so the client drops the channel
+    if (!res.ok) throw new Error(`no token: HTTP ${res.status}`);
+    return (await res.json()).token;
   },
 });
 ```
+
+Return an empty string only when the user may not join, since it makes the client drop the channel; throw on any other failure, which counts as temporary, so that `subscribe()` rejects with your error and a resubscribe after a reconnect is retried.
 
 The callback runs once per subscribe attempt, including automatic resubscribes. Each call has `authorizeTimeoutMs` to settle (default: the value of `ackTimeoutMs`, 10 s). Past that the attempt fails with `AuthorizeTimeoutError`: your `subscribe()` call rejects with it, a resubscribe after a reconnect reports it on `error` and retries, and a token that arrives late is discarded. Raise the option if your token endpoint can legitimately take longer.
 

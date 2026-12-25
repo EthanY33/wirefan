@@ -115,6 +115,11 @@ exactly what that covers.
   `--log-format` (`text` or `json`; default `text`). `debug` adds a line
   with the error that ended each connection, and `json` writes one object
   per line. Without the flags, log lines look as before.
+- `clients/js/examples/token-route.mjs`, a route for your app server that
+  decides who may join a `private-` or `presence-` channel and gets the token
+  from wirefan for those who may. Copy it and give it your own access check.
+  `clients/js/README.md` shows it in a Next.js app and says how to call it
+  from Express.
 - `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
   that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
   "Idle connections"; no result is published yet. The raw files of every run
@@ -215,6 +220,13 @@ exactly what that covers.
 - JavaScript client on Node 22: a dial that fails is noticed right away.
   Node 22 reports it with an `error` event and no `close`, so the client used
   to wait out `handshakeTimeoutMs` (10 s) before each retry.
+- The `authorize` examples in `README.md` and `clients/js/README.md` did not
+  look at the status of the answer. When the token route failed for a moment
+  with a JSON body, the client subscribed without a token, which wirefan
+  refuses, and gave the channel up. If you copied one of them, copy it again:
+  it now returns an empty string for a `403` and throws for any other failure,
+  so that a resubscribe is retried. Both use the path and field names of the
+  new route, so check those against your own.
 - `deploy/deploy.sh` no longer leaves wirefan stopped, or with a truncated
   binary, when saving the previous binary or installing the new one fails
   (for example on a full disk). The binary is installed through a temporary

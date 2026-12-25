@@ -4,8 +4,10 @@
 //   go build -o wirefan.exe ./cmd/wirefan     (repo root; drop .exe elsewhere)
 // or point WIREFAN_BIN at a binary.
 
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { tokenRoute } from "../examples/token-route.mjs";
 import { WirefanClient, WirefanError } from "../src/index.js";
+import { readmeAuthorize, readmes, serveTokenRoute } from "./readme.js";
 import { TestServer, binary } from "./server.js";
 
 const server = new TestServer();
@@ -80,6 +82,52 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
     } finally {
       client.close();
     }
+  });
+
+  describe.each(readmes)("with the example token route and the callback in %s", (readme) => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    /** A client on a page of an app whose access check always says the same. */
+    function visitor(mayJoin: boolean): WirefanClient {
+      serveTokenRoute(tokenRoute({ url: baseUrl, keyId, keySecret, canJoin: () => mayJoin }));
+      return new WirefanClient({
+        url: baseUrl,
+        key: keyId,
+        reconnect: false,
+        authorize: readmeAuthorize(readme),
+      });
+    }
+
+    it("lets a user into a private channel", async () => {
+      const client = visitor(true);
+      try {
+        await client.connect();
+        let got!: (data: unknown) => void;
+        const received = new Promise<unknown>((resolveEv) => (got = resolveEv));
+        await client.subscribe("private-route", (ev) => got(ev.data));
+        client.publish("private-route", "secret-hello");
+        expect(await received).toBe("secret-hello");
+      } finally {
+        client.close();
+      }
+    });
+
+    it("keeps a user out of a private channel, for a reason the client takes as final", async () => {
+      const client = visitor(false);
+      try {
+        await client.connect();
+        const err = await client.subscribe("private-route").then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect(err).toBeInstanceOf(WirefanError);
+        expect((err as WirefanError).code).toBe("AUTH_FAILED");
+      } finally {
+        client.close();
+      }
+    });
   });
 
   it("surfaces server rejections as typed WirefanError", async () => {

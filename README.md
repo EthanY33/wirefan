@@ -184,10 +184,16 @@ import { WirefanClient } from "@wirefan/client";
 const client = new WirefanClient({
   url: "wss://relay.example.com",
   key: "01...",
-  authorize: ({ socketId, channel }) =>
-    fetch("/wirefan/token", { method: "POST", body: JSON.stringify({ socketId, channel }) })
-      .then((r) => r.json())
-      .then((j) => j.token),
+  authorize: async ({ socketId, channel }) => {
+    const res = await fetch("/wirefan/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ socketId, channel }),
+    });
+    if (res.status === 403) return ""; // wirefan refuses it, so the client drops the channel
+    if (!res.ok) throw new Error(`no token: HTTP ${res.status}`);
+    return (await res.json()).token;
+  },
 });
 
 await client.connect();
@@ -195,9 +201,18 @@ await client.subscribe("private-room", (ev) => console.log(ev.data));
 client.publish("private-room", { hello: "world" });
 ```
 
-It is not on npm yet; see [`clients/js/README.md`](clients/js/README.md) to
-install it from the repo. Any WebSocket client works too: the protocol is
-plain JSON.
+`/wirefan/token` is a route on your own app server, which decides who may
+join a channel. One to copy is
+[`clients/js/examples/token-route.mjs`](clients/js/examples/token-route.mjs):
+you give it your access check, and it gets the token from wirefan. In the
+callback, return an empty string only when the user may not join, since it
+makes the client drop the channel; throw on any other failure, which counts as
+temporary, so that `subscribe()` rejects with your error and a resubscribe
+after a reconnect is retried.
+
+The client is not on npm yet; see
+[`clients/js/README.md`](clients/js/README.md) to install it from the repo.
+Any WebSocket client works too: the protocol is plain JSON.
 
 ## Performance
 
