@@ -64,7 +64,8 @@ jobs:
   client-js:
     # @wirefan/client unit tests plus the end-to-end suite against a real
     # server binary built from this commit (WIREFAN_BIN), so a protocol
-    # change that breaks the client fails here, not in a user's browser.
+    # change that breaks the client fails here, not in a user's browser. The
+    # demo page is opened in the Chrome that comes with the runner image.
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -86,6 +87,14 @@ jobs:
       - run: npm test
         env:
           WIREFAN_BIN: ${{ runner.temp }}/wirefan
+          WIREFAN_BROWSER_TEST: '1'
+      - name: Upload the browser traces of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: demo-page-traces
+          path: clients/js/test-results
+          if-no-files-found: ignore
       - name: Vendored demo client matches the package build
         run: |
           npm run vendor:web

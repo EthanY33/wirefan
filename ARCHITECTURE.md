@@ -399,6 +399,10 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `clients/js/test/`: unit tests plus an end-to-end suite against a real
   server binary (`WIREFAN_BIN`, or `wirefan`/`wirefan.exe` at the repo
   root; skipped with a notice otherwise).
+- `clients/js/test/demo-page.test.ts`: the embedded demo page in a real
+  Chrome, against the same binary: connecting, a pulse between two visitors,
+  the publish cap, a revoked key, a server restart. Runs only with
+  `WIREFAN_BROWSER_TEST=1`, which CI sets.
 
 Run subsets:
 
@@ -409,6 +413,8 @@ go test -short ./...              # everything except the 65 s keepalive test
 go test ./internal/conn/...       # one package tree
 go test -run TestSubscribe ./...  # by name
 cd clients/js && npm ci && npm test
+# the demo page in Chrome, from the repo root
+go build ./cmd/wirefan && WIREFAN_BROWSER_TEST=1 npm --prefix clients/js test -- test/demo-page.test.ts
 ```
 
 ---

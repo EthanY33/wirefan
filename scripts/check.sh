@@ -6,7 +6,11 @@
 # Left to CI: the one test that -short skips, which holds a connection open for
 # 65 seconds, govulncheck, which a new advisory can fail with no change here, and
 # the shellcheck step, because not every machine has it. The systemd-unit job is
-# left to CI too, because it installs a service as root.
+# left to CI too, because it installs a service as root. So is the demo page in a
+# real Chrome, which not every machine has. After changing web/ or clients/js/src,
+# run that one yourself:
+#   go build ./cmd/wirefan
+#   WIREFAN_BROWSER_TEST=1 npm --prefix clients/js test -- test/demo-page.test.ts
 cd "$(dirname "$0")/.." || exit 1
 export NO_COLOR=1 # color codes would eat the space the Stop hook has for errors
 

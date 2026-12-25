@@ -1,0 +1,157 @@
+// The demo page (web/) in a real Chrome, against the real server.
+//
+// The page is embedded in the binary, so build that first. From the repo root:
+//   go build ./cmd/wirefan
+//   WIREFAN_BROWSER_TEST=1 npm --prefix clients/js test -- test/demo-page.test.ts
+// Without the variable the suite is skipped, because it needs Chrome. CI sets it.
+//
+// A failed scenario leaves a trace of each visitor in clients/js/test-results.
+// Open one from clients/js with: npx playwright-core show-trace <file>
+// If this starts failing with no change to the page, Chrome has probably moved
+// past the pinned playwright-core. Update that first.
+
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Browser, BrowserContext, Page } from "playwright-core";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { TestServer, binary } from "./server.js";
+
+const enabled = process.env.WIREFAN_BROWSER_TEST === "1" && binary !== null;
+const traceDir = fileURLToPath(new URL("../test-results", import.meta.url));
+
+// How long the page gets to reach a state. This only bounds a failure, since a
+// wait ends as soon as the state is there. The page can wait 19 s between two
+// reconnect attempts, so it has to be well above that.
+const PATIENCE_MS = 45_000;
+
+interface Visitor {
+  context: BrowserContext;
+  /** Uncaught errors on the page. Any of them fails the scenario. */
+  errors: string[];
+}
+
+describe.skipIf(!enabled)("demo page in Chrome", { timeout: 180_000 }, () => {
+  const server = new TestServer();
+  let browser: Browser | undefined;
+  let key = "";
+  let visitors: Visitor[] = [];
+
+  beforeAll(async () => {
+    rmSync(traceDir, { recursive: true, force: true });
+    await server.start();
+    key = (await server.createKey("demo page")).id;
+    // Imported here so that a run that skips this suite does not load it.
+    const { chromium } = await import("playwright-core");
+    browser = await chromium.launch({ channel: "chrome" });
+  }, 120_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server.remove();
+  }, 120_000);
+
+  afterEach(async ({ task }) => {
+    const leaving = visitors;
+    visitors = [];
+    const failed = task.result?.state === "fail" || leaving.some((v) => v.errors.length > 0);
+    const name = task.name.replace(/\W+/g, "-");
+    for (const [i, { context }] of leaving.entries()) {
+      const path = join(traceDir, `${name}-visitor-${i + 1}.zip`);
+      await context.tracing.stop(failed ? { path } : {});
+      await context.close();
+    }
+    expect(leaving.flatMap((v) => v.errors), "uncaught errors on the page").toEqual([]);
+  }, 60_000);
+
+  /**
+   * Open the page as a new visitor. Each one has a browser profile of its own,
+   * so nothing can pass between two of them except through the server.
+   */
+  async function visit(keyId = key): Promise<Page> {
+    const context = await browser!.newContext();
+    const errors: string[] = [];
+    visitors.push({ context, errors });
+    await context.tracing.start({ screenshots: true, snapshots: true });
+    // The page loads its fonts from Google. The test must not need the internet.
+    await context.route((url) => url.origin !== server.url, (route) => route.abort());
+    const page = await context.newPage();
+    page.on("pageerror", (err) => errors.push(err.stack ?? err.message));
+    await page.goto(`${server.url}/?key=${keyId}`);
+    return page;
+  }
+
+  /** Wait until a visitor can see the text, or fail with what was there instead. */
+  async function shows(page: Page, selector: string, text: string): Promise<void> {
+    const target = page.locator(selector);
+    try {
+      // One wait inside the browser. Asking again and again from here would
+      // put a snapshot of the page into the trace each time.
+      await target.filter({ hasText: text }).waitFor({ timeout: PATIENCE_MS });
+    } catch (err) {
+      expect(await target.textContent()).toContain(text);
+      throw err;
+    }
+  }
+
+  async function isLive(page: Page): Promise<void> {
+    await shows(page, "#statusText", "Live");
+    expect(await page.locator("#status").getAttribute("data-state")).toBe("live");
+    expect(await page.locator("#btnPulse").isEnabled()).toBe(true);
+  }
+
+  it("connects", async () => {
+    await isLive(await visit());
+  });
+
+  it("shows a visitor's pulse to another visitor", async () => {
+    const one = await visit();
+    const two = await visit();
+    await isLive(one);
+    await isLive(two);
+    const socketId = await one.locator("#kvSocket").textContent();
+    await one.locator("#btnPulse").click();
+    await shows(two, "#feed", `Pulse from ·${socketId!.slice(-4)}`);
+  });
+
+  it("sends 4 of 10 pulses clicked at once and says why", async () => {
+    const page = await visit();
+    await isLive(page);
+    const after = await page.evaluate(() => {
+      // The page times its publishes with performance.now(). Holding that
+      // still puts all ten clicks in one instant, however slow this machine is.
+      const now = performance.now();
+      performance.now = () => now;
+      const button = document.querySelector<HTMLButtonElement>("#btnPulse")!;
+      for (let i = 0; i < 10; i++) button.click();
+      // Read before anything else runs, because the notice clears itself.
+      return {
+        published: document.querySelectorAll("#frames li[data-kind=publish]").length,
+        notice: document.querySelector("#notice")!.textContent,
+      };
+    });
+    expect(after.published).toBe(4);
+    expect(after.notice).toContain("Pulses are capped at 4 a second");
+  });
+
+  it("says so when the link's key is revoked", async () => {
+    const { id } = await server.createKey("revoked");
+    await server.revokeKey(id);
+    const page = await visit(id);
+    await shows(page, "#statusText", "Key rejected");
+    await shows(page, "#overlayTitle", "This demo link's key is no longer valid");
+  });
+
+  // Last, because it takes the server away.
+  it("comes back by itself after a server restart", async () => {
+    const page = await visit();
+    await isLive(page);
+    await server.stop();
+    await shows(page, "#overlayTitle", "Connection lost");
+    // The page keeps trying for at least 36 s, and this takes a few seconds.
+    await server.start();
+    await isLive(page);
+    await page.locator("#btnPulse").click();
+    await shows(page, "#feed", "Your pulse came back");
+  });
+});

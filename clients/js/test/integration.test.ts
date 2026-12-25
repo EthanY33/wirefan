@@ -4,121 +4,23 @@
 //   go build -o wirefan.exe ./cmd/wirefan     (repo root; drop .exe elsewhere)
 // or point WIREFAN_BIN at a binary.
 
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WirefanClient, WirefanError } from "../src/index.js";
+import { TestServer, binary } from "./server.js";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, "..", "..", "..");
-
-function findBinary(): string | null {
-  const fromEnv = process.env.WIREFAN_BIN;
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
-  for (const name of ["wirefan.exe", "wirefan"]) {
-    const p = join(repoRoot, name);
-    if (existsSync(p)) return p;
-  }
-  return null;
-}
-
-const binary = findBinary();
-const ADMIN_TOKEN = "itest-admin-token";
-// Derive ports from the pid to keep parallel runs from colliding.
-const port = 18100 + (process.pid % 500) * 2;
-const adminPort = port + 1;
-const baseUrl = `http://127.0.0.1:${port}`;
-const adminUrl = `http://127.0.0.1:${adminPort}`;
-
-let proc: ChildProcess | null = null;
-let stateDir: string | null = null;
+const server = new TestServer();
+let baseUrl = "";
 let keyId = "";
 let keySecret = "";
-let serverLog = "";
-
-async function waitForHealth(ms = 15_000): Promise<void> {
-  const start = Date.now();
-  for (;;) {
-    try {
-      const res = await fetch(`${baseUrl}/v1/health`);
-      if (res.ok) return;
-    } catch {
-      // not up yet
-    }
-    if (proc && proc.exitCode !== null) {
-      throw new Error(`server exited early (code ${proc.exitCode}):\n${serverLog}`);
-    }
-    if (Date.now() - start > ms) {
-      throw new Error(`server did not become healthy in ${ms}ms:\n${serverLog}`);
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
-
-function startServer(): void {
-  // sqlite store: minted keys must survive the restart in the reconnect test.
-  proc = spawn(
-    binary!,
-    [
-      `--listen=127.0.0.1:${port}`,
-      `--admin-addr=127.0.0.1:${adminPort}`,
-      "--allowed-origins=*",
-      "--dev",
-      "--store=sqlite",
-      `--db-path=${join(stateDir!, "itest.db")}`,
-    ],
-    {
-      env: {
-        ...process.env,
-        WIREFAN_ADMIN_TOKEN: ADMIN_TOKEN,
-        WIREFAN_STATE_DIR: stateDir!,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  proc.stdout?.on("data", (d: Buffer) => (serverLog += d.toString()));
-  proc.stderr?.on("data", (d: Buffer) => (serverLog += d.toString()));
-}
-
-async function stopServer(): Promise<void> {
-  if (proc && proc.exitCode === null) {
-    const p = proc;
-    p.kill();
-    await new Promise<void>((r) => {
-      p.once("exit", () => r());
-      setTimeout(r, 3000);
-    });
-  }
-  proc = null;
-}
 
 describe.skipIf(!binary)("integration: real wirefan server", () => {
   beforeAll(async () => {
-    stateDir = mkdtempSync(join(tmpdir(), "wirefan-itest-"));
-    startServer();
-    await waitForHealth();
+    await server.start();
+    baseUrl = server.url;
+    ({ id: keyId, secret: keySecret } = await server.createKey("itest"));
+  }, 60_000);
 
-    const res = await fetch(`${adminUrl}/v1/keys`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ADMIN_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name: "itest" }),
-    });
-    if (!res.ok) throw new Error(`mint key failed: ${res.status} ${await res.text()}`);
-    const body = (await res.json()) as { id: string; secret: string };
-    keyId = body.id;
-    keySecret = body.secret;
-  }, 30_000);
-
-  afterAll(async () => {
-    await stopServer();
-    if (stateDir) rmSync(stateDir, { recursive: true, force: true });
-  });
+  afterAll(() => server.remove(), 30_000);
 
   it("connects, fans a publish out from one client to another", async () => {
     const a = new WirefanClient({ url: baseUrl, key: keyId, reconnect: false });
@@ -217,9 +119,8 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
       });
 
       // A real network drop: restart the server. The key survives (sqlite).
-      await stopServer();
-      startServer();
-      await waitForHealth();
+      await server.stop();
+      await server.start();
 
       await reconnected;
       expect(client.socketId).not.toBe(firstSid);

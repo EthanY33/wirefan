@@ -35,6 +35,15 @@ npm test
 test. CI runs it on every pull request, next to the full suite. CI tests Linux
 on amd64 and arm64, and Windows; macOS is not tested.
 
+CI also opens the demo page in a real Chrome. After changing `web/` or
+`clients/js/src`, run that check too. It uses the Chrome you have installed,
+and the server is built first because the page is embedded in it:
+
+```bash
+go build ./cmd/wirefan
+WIREFAN_BROWSER_TEST=1 npm --prefix clients/js test -- test/demo-page.test.ts
+```
+
 `make build`, `make test-race`, `make lint` and `make bench` wrap the same
 commands. `make bench` needs Docker and bash; see
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
