@@ -212,6 +212,33 @@ jobs:
             echo "the filter blocked a system call" >&2
             exit 1
           fi
+      - name: Roll back an upgrade that left a link in place of the database
+        # deploy.sh copies the database back as root, into a directory that
+        # wirefan can write to. This new version never answers the health check,
+        # and it plants a link and a directory there, as somebody who has broken
+        # into wirefan could.
+        run: |
+          admin=http://127.0.0.1:6060
+          request() { curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$@"; }
+          sudo systemctl start wirefan
+          auth="Authorization: Bearer $(sudo cat /var/lib/wirefan/admin.token)"
+          key=$(request -H "$auth" -d '{"name":"ci"}' "$admin/v1/keys" | jq -re .id)
+          echo untouched | sudo tee /etc/outside
+          cat > "$RUNNER_TEMP/broken" <<'EOF'
+          #!/bin/sh
+          ln -sf /etc/outside /var/lib/wirefan/wirefan.db
+          mkdir -p /var/lib/wirefan/wirefan.db-wal
+          exec sleep infinity
+          EOF
+          digest=$(sha256sum "$RUNNER_TEMP/broken" | cut -d' ' -f1)
+          if sudo deploy/deploy.sh "$RUNNER_TEMP/broken" "$digest"; then
+            echo "deploy.sh kept a version that never answered" >&2
+            exit 1
+          fi
+          stat -c '%n belongs to %U' /etc/outside
+          [ "$(cat /etc/outside)" = untouched ]
+          echo "key is still listed after the rollback:"
+          request -H "$auth" "$admin/v1/keys" | jq -e --arg key "$key" 'any(.[]; .id == $key)'
       - name: Logs of a failed run
         # For a blocked system call the kernel logs its number.
         if: failure()

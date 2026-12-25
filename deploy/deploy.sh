@@ -140,13 +140,16 @@ snapshot_db() {
 # restore_db makes the DB files match the snapshot exactly: files with a
 # .prev are copied back, files without one are removed (a -wal the new
 # binary left behind must not be replayed onto the restored database).
+#
+# Each file is deleted before the copy. The wirefan user can write to this
+# directory, so somebody who has broken into wirefan could leave a link there,
+# which cp would follow as root, or a directory, which it would copy into.
 restore_db() {
     local f
     for f in "${DB_FILES[@]}"; do
+        rm -rf "$f" || return 1
         if [ -f "$f.prev" ]; then
             cp -p "$f.prev" "$f" || return 1
-        else
-            rm -f "$f" || return 1
         fi
     done
 }
