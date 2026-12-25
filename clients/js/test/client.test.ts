@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AckTimeoutError,
   AuthorizeTimeoutError,
@@ -594,6 +594,10 @@ describe("error routing", () => {
 });
 
 describe("private channels", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("fetches a token via authorize and sends it in the subscribe frame", async () => {
     const h = new FakeWSHarness();
     h.onDial = (ws) => autoAccept(ws, "SID9");
@@ -641,6 +645,27 @@ describe("private channels", () => {
     ]);
     c.close();
   });
+
+  it.each(["while authorize() is out", "from inside authorize()"])(
+    "rejects the subscribe() at once when the app calls close() %s",
+    async (when) => {
+      vi.useFakeTimers();
+      const h = new FakeWSHarness();
+      h.onDial = (ws) => autoAccept(ws, "S");
+      const c = makeClient(h, {
+        authorize: () => {
+          if (when === "from inside authorize()") c.close();
+          return new Promise<string>(() => {}); // the token route hangs
+        },
+      });
+      await c.connect();
+      const outcome = c.subscribe("private-room").catch((e: unknown) => e);
+      c.close();
+      // The deadline of that call would keep a Node process up as well.
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await outcome).toMatchObject({ name: "ConnectionClosedError", message: "client closed" });
+    },
+  );
 
   it("surfaces an authorize() that throws synchronously as the subscribe() rejection", async () => {
     const h = new FakeWSHarness();

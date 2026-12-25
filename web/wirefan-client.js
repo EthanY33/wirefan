@@ -20,7 +20,7 @@ var __classPrivateFieldSet = (this && this.__classPrivateFieldSet) || function (
     if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError("Cannot write private member to an object whose class did not declare it");
     return (kind === "a" ? f.call(receiver, value) : f ? f.value = value : state.set(receiver, value)), value;
 };
-var _WirefanClient_instances, _WirefanClient_url, _WirefanClient_authorize, _WirefanClient_WS, _WirefanClient_fetch, _WirefanClient_reconnect, _WirefanClient_eventTarget, _WirefanClient_ackTimeoutMs, _WirefanClient_authorizeTimeoutMs, _WirefanClient_handshakeTimeoutMs, _WirefanClient_random, _WirefanClient_ws, _WirefanClient_state, _WirefanClient_socketId, _WirefanClient_closed, _WirefanClient_everConnected, _WirefanClient_attempt, _WirefanClient_failedDials, _WirefanClient_question, _WirefanClient_hint, _WirefanClient_reconnectTimer, _WirefanClient_retryAt, _WirefanClient_dialedAt, _WirefanClient_handshakeTimer, _WirefanClient_epoch, _WirefanClient_channels, _WirefanClient_pending, _WirefanClient_listeners, _WirefanClient_connectWaiters, _WirefanClient_publishes, _WirefanClient_lastRef, _WirefanClient_emit, _WirefanClient_setState, _WirefanClient_end, _WirefanClient_dial, _WirefanClient_clearHandshakeTimer, _WirefanClient_onMessage, _WirefanClient_onConnected, _WirefanClient_onEvent, _WirefanClient_onErrorFrame, _WirefanClient_pendingIndexFor, _WirefanClient_settleOp, _WirefanClient_sendRaw, _WirefanClient_failPending, _WirefanClient_rejectConnectWaiters, _WirefanClient_onDrop, _WirefanClient_retryIn, _WirefanClient_onNetworkEvent, _WirefanClient_askWhy, _WirefanClient_dropQuestion, _WirefanClient_backoffDelay, _WirefanClient_cancelRetry, _WirefanClient_resubscribeAll, _WirefanClient_resubscribe, _WirefanClient_scheduleResubscribe, _WirefanClient_sendPublish, _WirefanClient_takePublish, _WirefanClient_ensureSubscribed, _WirefanClient_sendSubscribe, _WirefanClient_authorizeBounded, _WirefanClient_sendOp;
+var _WirefanClient_instances, _WirefanClient_url, _WirefanClient_authorize, _WirefanClient_WS, _WirefanClient_fetch, _WirefanClient_reconnect, _WirefanClient_eventTarget, _WirefanClient_ackTimeoutMs, _WirefanClient_authorizeTimeoutMs, _WirefanClient_handshakeTimeoutMs, _WirefanClient_random, _WirefanClient_ws, _WirefanClient_state, _WirefanClient_socketId, _WirefanClient_closed, _WirefanClient_everConnected, _WirefanClient_attempt, _WirefanClient_failedDials, _WirefanClient_question, _WirefanClient_hint, _WirefanClient_reconnectTimer, _WirefanClient_retryAt, _WirefanClient_dialedAt, _WirefanClient_handshakeTimer, _WirefanClient_epoch, _WirefanClient_channels, _WirefanClient_pending, _WirefanClient_authorizing, _WirefanClient_listeners, _WirefanClient_connectWaiters, _WirefanClient_publishes, _WirefanClient_lastRef, _WirefanClient_emit, _WirefanClient_setState, _WirefanClient_end, _WirefanClient_dial, _WirefanClient_clearHandshakeTimer, _WirefanClient_onMessage, _WirefanClient_onConnected, _WirefanClient_onEvent, _WirefanClient_onErrorFrame, _WirefanClient_pendingIndexFor, _WirefanClient_settleOp, _WirefanClient_sendRaw, _WirefanClient_failPending, _WirefanClient_rejectConnectWaiters, _WirefanClient_onDrop, _WirefanClient_retryIn, _WirefanClient_onNetworkEvent, _WirefanClient_askWhy, _WirefanClient_dropQuestion, _WirefanClient_backoffDelay, _WirefanClient_cancelRetry, _WirefanClient_resubscribeAll, _WirefanClient_resubscribe, _WirefanClient_scheduleResubscribe, _WirefanClient_sendPublish, _WirefanClient_takePublish, _WirefanClient_ensureSubscribed, _WirefanClient_sendSubscribe, _WirefanClient_authorizeBounded, _WirefanClient_sendOp;
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -226,6 +226,8 @@ export class WirefanClient {
         _WirefanClient_epoch.set(this, 0);
         _WirefanClient_channels.set(this, new Map());
         _WirefanClient_pending.set(this, []);
+        /** One function per authorize() call that is out. It ends the wait for it. */
+        _WirefanClient_authorizing.set(this, new Set());
         _WirefanClient_listeners.set(this, new Map());
         _WirefanClient_connectWaiters.set(this, []);
         /**
@@ -497,7 +499,7 @@ export class WirefanClient {
         });
     }
 }
-_WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _WirefanClient_WS = new WeakMap(), _WirefanClient_fetch = new WeakMap(), _WirefanClient_reconnect = new WeakMap(), _WirefanClient_eventTarget = new WeakMap(), _WirefanClient_ackTimeoutMs = new WeakMap(), _WirefanClient_authorizeTimeoutMs = new WeakMap(), _WirefanClient_handshakeTimeoutMs = new WeakMap(), _WirefanClient_random = new WeakMap(), _WirefanClient_ws = new WeakMap(), _WirefanClient_state = new WeakMap(), _WirefanClient_socketId = new WeakMap(), _WirefanClient_closed = new WeakMap(), _WirefanClient_everConnected = new WeakMap(), _WirefanClient_attempt = new WeakMap(), _WirefanClient_failedDials = new WeakMap(), _WirefanClient_question = new WeakMap(), _WirefanClient_hint = new WeakMap(), _WirefanClient_reconnectTimer = new WeakMap(), _WirefanClient_retryAt = new WeakMap(), _WirefanClient_dialedAt = new WeakMap(), _WirefanClient_handshakeTimer = new WeakMap(), _WirefanClient_epoch = new WeakMap(), _WirefanClient_channels = new WeakMap(), _WirefanClient_pending = new WeakMap(), _WirefanClient_listeners = new WeakMap(), _WirefanClient_connectWaiters = new WeakMap(), _WirefanClient_publishes = new WeakMap(), _WirefanClient_lastRef = new WeakMap(), _WirefanClient_onNetworkEvent = new WeakMap(), _WirefanClient_instances = new WeakSet(), _WirefanClient_emit = function _WirefanClient_emit(event, payload) {
+_WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _WirefanClient_WS = new WeakMap(), _WirefanClient_fetch = new WeakMap(), _WirefanClient_reconnect = new WeakMap(), _WirefanClient_eventTarget = new WeakMap(), _WirefanClient_ackTimeoutMs = new WeakMap(), _WirefanClient_authorizeTimeoutMs = new WeakMap(), _WirefanClient_handshakeTimeoutMs = new WeakMap(), _WirefanClient_random = new WeakMap(), _WirefanClient_ws = new WeakMap(), _WirefanClient_state = new WeakMap(), _WirefanClient_socketId = new WeakMap(), _WirefanClient_closed = new WeakMap(), _WirefanClient_everConnected = new WeakMap(), _WirefanClient_attempt = new WeakMap(), _WirefanClient_failedDials = new WeakMap(), _WirefanClient_question = new WeakMap(), _WirefanClient_hint = new WeakMap(), _WirefanClient_reconnectTimer = new WeakMap(), _WirefanClient_retryAt = new WeakMap(), _WirefanClient_dialedAt = new WeakMap(), _WirefanClient_handshakeTimer = new WeakMap(), _WirefanClient_epoch = new WeakMap(), _WirefanClient_channels = new WeakMap(), _WirefanClient_pending = new WeakMap(), _WirefanClient_authorizing = new WeakMap(), _WirefanClient_listeners = new WeakMap(), _WirefanClient_connectWaiters = new WeakMap(), _WirefanClient_publishes = new WeakMap(), _WirefanClient_lastRef = new WeakMap(), _WirefanClient_onNetworkEvent = new WeakMap(), _WirefanClient_instances = new WeakSet(), _WirefanClient_emit = function _WirefanClient_emit(event, payload) {
     const set = __classPrivateFieldGet(this, _WirefanClient_listeners, "f").get(event);
     if (!set)
         return;
@@ -540,6 +542,8 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
         }
     }
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_failPending).call(this, err);
+    for (const stop of __classPrivateFieldGet(this, _WirefanClient_authorizing, "f"))
+        stop(err);
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_rejectConnectWaiters).call(this, err);
     __classPrivateFieldSet(this, _WirefanClient_socketId, null, "f");
     for (const rec of __classPrivateFieldGet(this, _WirefanClient_channels, "f").values()) {
@@ -1028,22 +1032,31 @@ async function _WirefanClient_resubscribe(channel, rec, epoch, retries) {
     await __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_sendOp).call(this, "subscribe", channel, frame, rec);
 }, _WirefanClient_authorizeBounded = function _WirefanClient_authorizeBounded(ctx, epoch) {
     return new Promise((resolve, reject) => {
+        const settle = () => {
+            clearTimeout(timer);
+            __classPrivateFieldGet(this, _WirefanClient_authorizing, "f").delete(stop);
+        };
+        const stop = (err) => {
+            settle();
+            reject(err);
+        };
         const fail = (err) => {
             // A call that fails, or a deadline that expires, after the connection
             // changed says nothing about the current one: the drop is what ended
             // this attempt, just as when a stale call returns its token late
             // (#sendSubscribe).
-            reject(__classPrivateFieldGet(this, _WirefanClient_state, "f") === "connected" && __classPrivateFieldGet(this, _WirefanClient_epoch, "f") === epoch
+            stop(__classPrivateFieldGet(this, _WirefanClient_state, "f") === "connected" && __classPrivateFieldGet(this, _WirefanClient_epoch, "f") === epoch
                 ? err
                 : new ConnectionClosedError("connection dropped while authorizing"));
         };
         const timer = setTimeout(() => {
             fail(new AuthorizeTimeoutError(ctx.channel, __classPrivateFieldGet(this, _WirefanClient_authorizeTimeoutMs, "f")));
         }, __classPrivateFieldGet(this, _WirefanClient_authorizeTimeoutMs, "f"));
+        __classPrivateFieldGet(this, _WirefanClient_authorizing, "f").add(stop);
         // The async wrapper turns a synchronous throw into a rejection.
         (async () => __classPrivateFieldGet(this, _WirefanClient_authorize, "f").call(this, ctx))()
             .then(resolve, fail)
-            .finally(() => clearTimeout(timer));
+            .finally(settle);
     });
 }, _WirefanClient_sendOp = function _WirefanClient_sendOp(kind, channel, frame, rec = null) {
     return new Promise((resolve, reject) => {
