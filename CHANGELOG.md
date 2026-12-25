@@ -313,6 +313,9 @@ exactly what that covers.
   server went on sending messages that nobody received. The call now takes the
   restored channel over, as `clients/js/README.md` says. After `close()` such a
   failure no longer fires an `error` event.
+- JavaScript client: `close()` now also ends a `subscribe()` that is waiting
+  for `authorize()`. Before, it settled only once that call did, so a call that
+  never settled left it open for good.
 - JavaScript client with the `ws` package as `webSocket`: calling `close()`
   while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
   ended the whole Node process with an unhandled `error` event. The client

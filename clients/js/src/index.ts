@@ -583,6 +583,8 @@ export class WirefanClient {
 
   #channels = new Map<string, ChannelRecord>();
   #pending: PendingOp[] = [];
+  /** One function per authorize() call that is out. It ends the wait for it. */
+  #authorizing = new Set<(err: Error) => void>();
   #listeners = new Map<keyof ClientEvents, Set<Handler<never>>>();
 
   #connectWaiters: { resolve: () => void; reject: (e: Error) => void }[] = [];
@@ -744,6 +746,7 @@ export class WirefanClient {
       }
     }
     this.#failPending(err);
+    for (const stop of this.#authorizing) stop(err);
     this.#rejectConnectWaiters(err);
     this.#socketId = null;
     for (const rec of this.#channels.values()) {
@@ -1476,12 +1479,20 @@ export class WirefanClient {
    */
   #authorizeBounded(ctx: AuthorizeContext, epoch: number): Promise<string> {
     return new Promise<string>((resolve, reject) => {
+      const settle = (): void => {
+        clearTimeout(timer);
+        this.#authorizing.delete(stop);
+      };
+      const stop = (err: unknown): void => {
+        settle();
+        reject(err);
+      };
       const fail = (err: unknown): void => {
         // A call that fails, or a deadline that expires, after the connection
         // changed says nothing about the current one: the drop is what ended
         // this attempt, just as when a stale call returns its token late
         // (#sendSubscribe).
-        reject(
+        stop(
           this.#state === "connected" && this.#epoch === epoch
             ? err
             : new ConnectionClosedError("connection dropped while authorizing"),
@@ -1490,10 +1501,11 @@ export class WirefanClient {
       const timer = setTimeout(() => {
         fail(new AuthorizeTimeoutError(ctx.channel, this.#authorizeTimeoutMs));
       }, this.#authorizeTimeoutMs);
+      this.#authorizing.add(stop);
       // The async wrapper turns a synchronous throw into a rejection.
       (async () => this.#authorize!(ctx))()
         .then(resolve, fail)
-        .finally(() => clearTimeout(timer));
+        .finally(settle);
     });
   }
 
