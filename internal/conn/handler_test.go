@@ -863,6 +863,62 @@ func TestDropPoliciesKeepLittleInSocket(t *testing.T) {
 	}
 }
 
+// bufferSpy is a TCP connection that reports the send buffer it is asked for.
+type bufferSpy struct {
+	*net.TCPConn
+	asked chan int
+}
+
+func (s bufferSpy) SetWriteBuffer(n int) error {
+	s.asked <- n
+	return s.TCPConn.SetWriteBuffer(n)
+}
+
+// TestOnlyDropPoliciesShrinkSocketBuffer: with PolicyDisconnect a large kernel
+// buffer keeps a client that reads connected through a burst, so Run may ask for
+// a small one only under the policies that drop messages.
+func TestOnlyDropPoliciesShrinkSocketBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		policy Policy
+		want   []int
+	}{
+		{PolicyDisconnect{}, nil},
+		{PolicyDropOldest{}, []int{dropSocketBuffer}},
+		{PolicyDropNewest{}, []int{dropSocketBuffer}},
+	} {
+		t.Run(fmt.Sprintf("%T", tc.policy), func(t *testing.T) {
+			rl := ratelimit.New(100, 200, time.Hour)
+			t.Cleanup(rl.Close)
+			asked := make(chan int, 8)
+			srv := httptest.NewUnstartedServer(websocketHandlerCtx(func(ctx context.Context, c *websocket.Conn) {
+				_ = Run(ctx, c, "01HTEST", "test-key", Deps{
+					Registry:      registry.NewSyncMap(),
+					SigningSecret: "test-signing-secret",
+					Fanout:        fanout.NewPerConn(),
+					RateLimit:     rl,
+					Policy:        tc.policy,
+					Hub:           hub.New(),
+				})
+			}))
+			srv.Config.ConnContext = func(ctx context.Context, nc net.Conn) context.Context {
+				return WithNetConn(ctx, bufferSpy{nc.(*net.TCPConn), asked})
+			}
+			srv.Start()
+			t.Cleanup(srv.Close)
+
+			// Run sets the buffer before it sends the hello that dialReady reads.
+			dialReady(t, strings.Replace(srv.URL, "http", "ws", 1))
+			var got []int
+			for len(asked) > 0 {
+				got = append(got, <-asked)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("Run asked for the send buffers %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestAdmittedBurstKeepsReadersConnected is the regression for a send queue
 // smaller than the publish burst. The queue held 64 frames while a fresh conn
 // may publish 100 at once, and readPump handles a burst that is already in
