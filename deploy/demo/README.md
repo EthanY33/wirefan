@@ -52,6 +52,8 @@ WIREFAN_KEY_IP_RATE=20
 WIREFAN_KEY_IP_BURST=64
 ```
 
+Releases up to v1.0.2 ignore both settings without a warning.
+
 A tab of the demo page sends 4 a second at most, and the burst covers a client
 that rejoins 64 channels after a reconnect. Caddy proxies from loopback, so
 `WIREFAN_TRUSTED_PROXIES` has to list `127.0.0.1`, as `provision.sh` sets it.
