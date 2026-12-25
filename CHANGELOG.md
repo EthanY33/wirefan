@@ -275,6 +275,14 @@ exactly what that covers.
   messages totalling more than 1 MiB can still close a subscriber on a slow
   link or a busy host; `docs/PROTOCOL.md` section 9 lists the remaining
   cases.
+- A client that was reading could be closed with `1008` after it had sent many
+  requests at once that the server refused, for example over a rate limit. The
+  `error` answers filled its send buffer, and the next event found no room. With
+  `--conn-publish-rate` and `--key-rate` raised, one short pause of a busy
+  publisher was enough. An `error` frame is now left out while as many messages
+  wait for the client as its own requests can bring it at once (264 by default).
+  `wirefan_rate_limited_total` still counts every request that a rate limit
+  refused. See section 11 of `docs/PROTOCOL.md`.
 - JavaScript client: a channel refused with `SUBSCRIBE_FAILED` on
   resubscribe is now kept and retried with backoff (with a fresh token on
   private channels) instead of being dropped, since the server sends it only

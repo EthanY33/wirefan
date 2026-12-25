@@ -1099,7 +1099,10 @@ brings its sender two frames, the event and the `published` that confirms
 it. So it grows with `--conn-publish-burst`, and besides with `--key-burst`,
 or with `--conn-publish-burst` and `--max-channels-per-conn` when those two
 together are more (`Limits.sendQueueSlots` in `internal/conn/conn.go`), and
-no flag can make it shorter. The control burst follows
+no flag can make it shorter. An error frame is left out once as many frames
+wait as one conn may send at once (`sendErrorFrame`). A client may send any
+number of requests that are refused, and when their answers filled the chan,
+the next event closed a conn that was reading. The control burst follows
 `--max-channels-per-conn`, so that a client can still rejoin all of its
 channels at once; how many of those the key admits is up to `--key-burst`.
 `--max-frame-bytes` is why the first 64 frames in the send chan have a
