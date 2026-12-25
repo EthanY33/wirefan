@@ -81,17 +81,37 @@ func (h *RestHandler) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		ah := r.Header.Get("Authorization")
 		const p = "Bearer "
 		if !strings.HasPrefix(ah, p) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			refuseAdmin(w, r)
 			return
 		}
 		got := []byte(ah[len(p):])
 		want := []byte(h.adminToken)
 		if len(got) != len(want) || subtle.ConstantTimeCompare(got, want) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			refuseAdmin(w, r)
 			return
 		}
 		next(w, r)
 	}
+}
+
+// refuseAdmin answers a request without the right admin token. The path needs
+// sanitizeLogValue because anybody who reaches the listener can choose it.
+func refuseAdmin(w http.ResponseWriter, r *http.Request) {
+	audit(r, slog.LevelWarn, "admin.auth_failed", "method", r.Method, "path", sanitizeLogValue(r.URL.Path))
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+// audit logs one admin event. docs/DEPLOY.md section 10 lists the events and
+// how to find them by the audit=true they all carry. The address is always
+// RemoteAddr: the admin listener is not behind the proxy, so there an
+// X-Forwarded-For header is only what the caller wrote. attrs must never hold
+// a key secret, the admin token or a token somebody presented.
+//
+// Refused credentials on the public listener are not events. Anybody can send
+// those, so they stay out of the log; refused upgrades are counted instead.
+func audit(r *http.Request, level slog.Level, event string, attrs ...any) {
+	attrs = append([]any{"audit", true, "remote_addr", r.RemoteAddr}, attrs...)
+	slog.Log(r.Context(), level, event, attrs...)
 }
 
 // writeJSON serializes v as JSON with the correct content-type. Errors during
@@ -128,6 +148,7 @@ func (h *RestHandler) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	audit(r, slog.LevelInfo, "key.create", "key_id", k.ID, "name", sanitizeLogValue(k.Name))
 	writeJSON(w, http.StatusCreated, map[string]string{"id": k.ID, "name": k.Name, "secret": secret})
 }
 
@@ -159,7 +180,8 @@ func (h *RestHandler) revoke(w http.ResponseWriter, r *http.Request) {
 	}
 	// The store change stops new upgrades and sign requests; sockets already
 	// open with the key would otherwise keep working until they disconnect.
-	h.hub.CloseKey(id, websocket.StatusPolicyViolation, "key revoked")
+	n := h.hub.CloseKey(id, websocket.StatusPolicyViolation, "key revoked")
+	audit(r, slog.LevelInfo, "key.revoke", "key_id", id, "connections_closed", n)
 	w.WriteHeader(http.StatusNoContent)
 }
 

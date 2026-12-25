@@ -112,7 +112,8 @@ numbers do not).
 **Boot.**
 
 1. `cmd/wirefan/main.go: main`: sets up the SIGINT/SIGTERM-cancelable
-   context and calls `parseFlags` (`--version` prints and exits).
+   context, calls `parseFlags` (`--version` prints and exits) and applies
+   `--log-level` and `--log-format` (`setupLogging`).
 2. `cmd/wirefan/main.go: run`: opens the store, resolves the admin token,
    generates the per-boot token-signing secret, picks the registry, the
    backpressure policy and the fanout from their flags, builds the per-key
@@ -289,7 +290,7 @@ only counters end in `_total`.
 | Swap registry impl                  | `--registry=sync-map\|sharded` (`cmd/wirefan/main.go: newRegistry`) |
 | Swap store backend                  | `--store=sqlite\|memory`, `--db-path` (`cmd/wirefan/main.go: openStore`) |
 | Change the key-database schema      | `internal/store/migrate.go: migrations` (append-only, contiguous versions) |
-| Add an admin REST endpoint          | `internal/server/rest.go: RestHandler.RegisterAdmin` (wrap it in `requireAdmin`) |
+| Add an admin REST endpoint          | `internal/server/rest.go: RestHandler.RegisterAdmin` (wrap it in `requireAdmin`; if it changes something, log it with `audit`) |
 | Modify shutdown behavior            | `internal/server/server.go: Server.Run` + `internal/hub/hub.go: Drain` |
 | Modify what a key revoke does       | `internal/server/rest.go: revoke` + `internal/hub/hub.go: CloseKey` |
 | Add a reason for the server to close a conn | `internal/conn/conn.go: closeCauses`, `internal/metrics/prom.go: realRegister`; the reasons are listed in `docs/PROTOCOL.md` §8 and `docs/DEPLOY.md` §9 |
@@ -319,6 +320,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   draining.
 - `internal/server/rest_test.go`: key admin, revoke closing live conns,
   `/v1/auth/sign` input checks.
+- `internal/server/audit_test.go`: the log lines for admin events, and that
+  they hold no secret or token.
 - `internal/server/upgrade_test.go`: key check, trusted proxies and
   `X-Forwarded-For`, per-IP cap and per-address rate limit (IPv6 by /64).
 - `internal/server/auth_refusal_test.go`: the refusing side of the
@@ -363,9 +366,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   field-shift forgery, non-canonical jti.
 - `internal/auth/token_fuzz_test.go`: tokens with one byte changed, one
   token used 64 times at once, `FuzzVerifyToken`.
-- `cmd/wirefan/main_test.go`: flag parsing, `--version`, boot and clean
-  exit, SQLite keys surviving a restart, the limit flags and the per-address
-  limit from the environment on a live connection.
+- `cmd/wirefan/main_test.go`: flag parsing, `--version`, log level and
+  format, boot and clean exit, SQLite keys surviving a restart, the limit
+  flags and the per-address limit from the environment on a live connection.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process
   against a real upgrade handler and checks its exit codes 0, 2, 3, 5, 6
   and 7 and its `SUMMARY` line. Also checks that a blocked publisher catches

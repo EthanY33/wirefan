@@ -1048,10 +1048,17 @@ Three layers: Prometheus metrics, slog logs, and pprof.
   Every series of the four with labels is exposed at 0 from the start, so
   `rate()` sees the first event. No label carries a key id or a client
   address.
-- **slog**: log calls go through `log/slog`'s default logger. Nothing
-  installs a handler, so Go's default applies: text lines on stderr,
-  Info level and above. There is no handler or level selection in
-  1.0.
+- **slog**: log calls go through `log/slog`'s default logger, by default
+  as text lines on stderr at Info level and above. `--log-level` moves
+  the level and `--log-format=json` installs a JSON handler
+  (`cmd/wirefan/main.go: setupLogging`). Text keeps Go's own default
+  handler, so its lines look the way they did in 1.0. The admin routes
+  write one `audit=true` line for each key created or revoked and each
+  request without the right admin token, and never a secret or a token
+  (`internal/server/rest.go: audit`, events in DEPLOY.md §10).
+  Credentials refused on the public listener are not logged, because
+  anybody can send those: refused upgrades are counted by reason
+  instead.
 - **pprof**: `/debug/pprof/*` is mounted on the separate admin
   listener (`--admin-addr`, default `127.0.0.1:6060`) together with
   `/metrics` and `/v1/keys`, so neither profiling nor key management

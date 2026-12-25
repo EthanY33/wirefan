@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -56,6 +57,8 @@ func versionLine() string {
 // wires together before handing deps to server.New.
 type appConfig struct {
 	srv         server.Config
+	logLevel    string      // a key of logLevels
+	logFormat   string      // "text" | "json"
 	store       string      // "sqlite" | "memory"
 	dbPath      string      // sqlite file path; empty means <state-dir>/wirefan.db
 	registry    string      // "sync-map" | "sharded"
@@ -81,11 +84,37 @@ func main() {
 		fmt.Println(versionLine())
 		return
 	}
+	setupLogging(os.Stderr, cfg)
 	slog.Info("wirefan starting", "version", buildVersion(), "go", runtime.Version())
 	if err := run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
+}
+
+// logLevels holds the values --log-level takes.
+var logLevels = map[string]slog.Level{
+	"debug": slog.LevelDebug,
+	"info":  slog.LevelInfo,
+	"warn":  slog.LevelWarn,
+	"error": slog.LevelError,
+}
+
+// setupLogging applies --log-level and --log-format to everything the process
+// logs. Text leaves Go's default handler in place and only moves its level, so
+// lines keep the shape they had before the flags existed. JSON goes to w.
+func setupLogging(w io.Writer, cfg appConfig) {
+	level := logLevels[cfg.logLevel]
+	if cfg.logFormat == "text" {
+		slog.SetLogLoggerLevel(level)
+		return
+	}
+	// SetDefault also routes what the log package prints through the handler.
+	// That is net/http reporting a failed Accept or a handler that panicked, so
+	// log it as an error. As info, the default, --log-level=warn would hide
+	// those lines, and in text it does not.
+	slog.SetLogLoggerLevel(slog.LevelError)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})))
 }
 
 // openStore selects the key store per --store. SQLite is the default so
@@ -338,6 +367,8 @@ func parseFlags(args []string) (appConfig, error) {
 	adminAddr := fs.String("admin-addr", "127.0.0.1:6060", "admin listener address (/metrics, /debug/pprof/*, /v1/keys); empty disables")
 	origins := fs.String("allowed-origins", "", "comma-separated WebSocket Origin allowlist (e.g. https://example.com,https://staging.example.com); patterns that match every origin, such as '*', are rejected outside --dev")
 	dev := fs.Bool("dev", false, "developer mode: permits --allowed-origins=*")
+	logLevel := fs.String("log-level", "info", "lowest level to log: debug, info, warn or error")
+	logFormat := fs.String("log-format", "text", "log line format on stderr: text or json (one object per line)")
 	storeKind := fs.String("store", "sqlite", "key store backend: sqlite (persistent, default) or memory (wiped on restart)")
 	dbPath := fs.String("db-path", "", "sqlite database file (default <state-dir>/wirefan.db; state dir is $WIREFAN_STATE_DIR or ./var)")
 	registryKind := fs.String("registry", "sync-map", "channel registry implementation: sync-map or sharded")
@@ -370,6 +401,12 @@ func parseFlags(args []string) (appConfig, error) {
 	}
 	if *showVersion {
 		return appConfig{showVersion: true}, nil
+	}
+	if _, ok := logLevels[*logLevel]; !ok {
+		return appConfig{}, errors.New("--log-level must be debug, info, warn or error")
+	}
+	if *logFormat != "text" && *logFormat != "json" {
+		return appConfig{}, errors.New("--log-format must be text or json")
 	}
 	if *storeKind != "sqlite" && *storeKind != "memory" {
 		return appConfig{}, errors.New("--store must be sqlite or memory")
@@ -440,6 +477,9 @@ func parseFlags(args []string) (appConfig, error) {
 			AdminAddr:      *adminAddr,
 			AllowedOrigins: cleaned,
 		},
+		logLevel:  *logLevel,
+		logFormat: *logFormat,
+
 		store:    *storeKind,
 		dbPath:   *dbPath,
 		registry: *registryKind,

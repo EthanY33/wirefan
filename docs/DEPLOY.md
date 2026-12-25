@@ -293,7 +293,7 @@ A server that is already set up keeps its old unit, because `deploy.sh`
 `deploy/` directory to the server and run
 `sudo ./provision.sh --domain wirefan.example.com` in it again. That keeps
 the installed binary and saves the old unit as `wirefan.service.bak`. Changes
-you made to the unit itself, such as flags for limits (step 10) or another
+you made to the unit itself, such as added flags (step 10) or another
 `--admin-addr` (step 9), have to be made again.
 
 The filter makes any other system call fail with `operation not permitted`.
@@ -399,8 +399,9 @@ already-issued tokens; clients must fetch a fresh one from
 `POST /v1/auth/sign` and reconnect.
 
 To see which version is installed, run `/usr/local/bin/wirefan --version`.
-Every start also logs it: `sudo journalctl -u wirefan | grep 'wirefan starting'`
-shows lines ending in `version=v1.0.0 go=go1.26.x`.
+By default, every start also logs it:
+`sudo journalctl -u wirefan | grep 'wirefan starting'` shows lines ending in
+`version=v1.0.0 go=go1.26.x`.
 
 ### Manual rollback
 
@@ -681,6 +682,55 @@ newer wirefan) produces the same `ERROR fatal err=...` shape. During
 graceful shutdown `/v1/health` flips to `503` with body `draining` so
 load balancers can drain; steady state is `200` `ok`.
 
+### API key changes and failed admin logins
+
+Each change to the API keys, and each `/v1/keys` request without the right
+admin token, leaves one log line that carries `audit=true`, the name of the
+event and the address of the caller (`remote_addr`). With the shipped unit
+that address is always `127.0.0.1`, because only the server itself can reach
+the admin listener:
+
+| Event | Level | Other fields | Logged when |
+|---|---|---|---|
+| `key.create` | info | `key_id`, `name` | a key was created |
+| `key.revoke` | info | `key_id`, `connections_closed` | a key was revoked |
+| `admin.auth_failed` | warn | `method`, `path` | a request got `401`: its admin token was missing or wrong |
+
+```bash
+sudo journalctl -u wirefan | grep audit=true
+# ... INFO key.create audit=true remote_addr=127.0.0.1:41234 key_id=01... name=production-app
+sudo journalctl -u wirefan | grep admin.auth_failed   # failed admin logins only
+```
+
+A key's secret, the admin token and a wrong token somebody presented are
+never logged. Neither are credentials refused on the public listener, since
+anybody can send those; refused upgrades are counted in
+`wirefan_upgrade_rejected_total` instead (step 9).
+
+### Log level and format
+
+Two flags change what wirefan logs. Add them to `ExecStart` in
+`/etc/systemd/system/wirefan.service`, then run
+`sudo systemctl daemon-reload && sudo systemctl restart wirefan`. A
+`provision.sh` re-run rewrites the unit, so re-apply them afterwards.
+
+- `--log-level=debug|info|warn|error` (default `info`): the lowest level
+  that is logged. `debug` adds a `conn closed` line when a connection ends,
+  with the error that ended it. `warn` and `error` hide the `key.create`
+  and `key.revoke` lines above, and the `wirefan starting` line with the
+  version (step 7). `error` also hides every warning: `admin.auth_failed`,
+  `ws upgrade failed` (step 9) and those about a bad value in
+  `/etc/wirefan/env`, such as a `WIREFAN_TRUSTED_PROXIES` entry or
+  `WIREFAN_KEY_IP_RATE`, so the check in C.1 needs `warn` or lower.
+- `--log-format=text|json` (default `text`): `json` writes one JSON object
+  per line, for a log collector. The events above are then found with
+  `grep '"audit":true'`. A mistake in the flags themselves is reported
+  before they apply, so that line is always text.
+
+Event names, field names and the rest of the wording are not covered by the
+1.x promise in `docs/COMPATIBILITY.md`; the two flags are. If you alert on a
+log line, check it after an upgrade.
+
 ### Tuning limits
 
 The limits on what one client or one API key may do have flags. The
@@ -889,7 +939,7 @@ edit and restart:
 
 ```bash
 sudo journalctl -u wirefan --since "10 min ago" | grep WIREFAN_TRUSTED_PROXIES
-# expect: no output
+# expect: no output (--log-level=error would hide the warning)
 ```
 
 A list that is valid but incomplete or out of date produces no warning,

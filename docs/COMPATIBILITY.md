@@ -49,10 +49,10 @@ release, with a published schedule for retiring `v1`.
 
 - Every flag: `--listen`, `--admin-addr`, `--allowed-origins`, `--dev`,
   `--store`, `--db-path`, `--registry`, `--fanout`, `--version`,
-  `--key-rate`, `--key-burst`, `--conn-publish-rate`,
-  `--conn-publish-burst`, `--max-channels-per-conn`,
-  `--max-subscribers-per-channel`, `--max-frame-bytes`,
-  `--slow-consumer-policy`.
+  `--log-level`, `--log-format`, `--key-rate`, `--key-burst`,
+  `--conn-publish-rate`, `--conn-publish-burst`,
+  `--max-channels-per-conn`, `--max-subscribers-per-channel`,
+  `--max-frame-bytes`, `--slow-consumer-policy`.
 - Every environment variable: `WIREFAN_ADMIN_TOKEN`, `WIREFAN_STATE_DIR`,
   `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
   `WIREFAN_KEY_IP_BURST`.

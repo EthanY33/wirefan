@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -655,6 +658,95 @@ func TestVersionLineNamesVersionAndPlatform(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Fatalf("versionLine() = %q, missing %q", line, want)
 		}
+	}
+}
+
+// panicLine is the shape of what net/http prints through the log package when
+// a handler panics: one message over several lines.
+const panicLine = "http: panic serving 127.0.0.1:1: boom\ngoroutine 1 [running]:"
+
+// logWith applies args as main does, logs "hello" at every level and panicLine
+// through the log package, and returns the lines that came out.
+func logWith(t *testing.T, args ...string) []string {
+	t.Helper()
+	cfg, err := parseFlags(append([]string{"--allowed-origins=https://example.com"}, args...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger, out, flags := slog.Default(), log.Writer(), log.Flags()
+	level := slog.SetLogLoggerLevel(slog.LevelInfo)
+	defer func() {
+		slog.SetDefault(logger)
+		log.SetOutput(out)
+		log.SetFlags(flags)
+		slog.SetLogLoggerLevel(level)
+	}()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	setupLogging(&buf, cfg)
+	for _, l := range []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError} {
+		slog.Log(context.Background(), l, "hello", "to", "you")
+	}
+	log.Print(panicLine)
+	return strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+}
+
+// TestLogFlags covers --log-level and --log-format. A value that is not on the
+// list is refused, each level lets through itself and what is above it, text
+// lines are the ones Go's default logger always printed, and with json every
+// line is one JSON object. No level hides what net/http reports by itself.
+func TestLogFlags(t *testing.T) {
+	for _, arg := range []string{"--log-level=loud", "--log-level=INFO", "--log-level=", "--log-format=xml", "--log-format="} {
+		name, _, _ := strings.Cut(arg, "=")
+		if _, err := parseFlags([]string{"--allowed-origins=https://example.com", arg}); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: got error %v, want one naming %s", arg, err, name)
+		}
+	}
+
+	stamp := regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} `)
+	all := []string{"DEBUG", "INFO", "WARN", "ERROR"}
+	for _, c := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, all[1:]}, // the default
+		{[]string{"--log-level=debug"}, all},
+		{[]string{"--log-level=info"}, all[1:]},
+		{[]string{"--log-level=warn"}, all[2:]},
+		{[]string{"--log-level=error"}, all[3:]},
+	} {
+		t.Run("text"+strings.Join(c.args, ""), func(t *testing.T) {
+			var want []string
+			for _, l := range c.want {
+				want = append(want, "<time> "+l+" hello to=you")
+			}
+			want = append(want, strings.Split("<time> "+panicLine, "\n")...)
+			got := logWith(t, c.args...)
+			for i := range got {
+				got[i] = stamp.ReplaceAllString(got[i], "<time> ")
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("logged:\n%q\nwant:\n%q", got, want)
+			}
+		})
+		t.Run("json"+strings.Join(c.args, ""), func(t *testing.T) {
+			type line struct{ Level, Msg, To string }
+			var want, got []line
+			for _, l := range c.want {
+				want = append(want, line{l, "hello", "you"})
+			}
+			want = append(want, line{"ERROR", panicLine, ""})
+			for _, raw := range logWith(t, append(c.args, "--log-format=json")...) {
+				var l line
+				if err := json.Unmarshal([]byte(raw), &l); err != nil {
+					t.Fatalf("not a JSON object: %v: %s", err, raw)
+				}
+				got = append(got, l)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("logged:\n%q\nwant:\n%q", got, want)
+			}
+		})
 	}
 }
 

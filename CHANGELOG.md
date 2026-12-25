@@ -80,6 +80,16 @@ exactly what that covers.
   `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
   value 0, so `rate()` and `increase()` no longer miss the first refusal or
   drop.
+- The log now records API key changes and failed admin logins: one line for
+  each key created (`key.create`) or revoked (`key.revoke`), and a warning
+  for each request without the right admin token (`admin.auth_failed`).
+  Each carries `audit=true` and the caller's address, never a secret or a
+  token. `docs/DEPLOY.md` section 10 lists the fields and how to filter for
+  them.
+- `--log-level` (`debug`, `info`, `warn` or `error`; default `info`) and
+  `--log-format` (`text` or `json`; default `text`). `debug` adds a line
+  with the error that ended each connection, and `json` writes one object
+  per line. Without the flags, log lines look as before.
 - `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
   that an idle connection costs. `docs/BENCHMARKS.md` has the commands under
   "Idle connections"; no result is published yet. The raw files of every run
