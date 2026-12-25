@@ -1018,6 +1018,10 @@ What raising one costs:
 - **Any rate.** Every subscriber has to keep up with what is published. On a
   small server or a slow link, more of them will be disconnected.
   `wirefan_conn_closed_total{reason="slow_consumer"}` (section 9) shows it.
+  If a client sends many messages at once, raise `--key-burst` to that number
+  too, and on a WebSocket also `--conn-publish-burst`. The send buffer grows
+  with the bursts, not with the rates, and a longer batch can disconnect
+  clients that are reading.
 - **`--key-burst`, or `--conn-publish-burst` and `--max-channels-per-conn`
   together.** The send buffer of each connection grows with the larger of the
   two, and once more with `--conn-publish-burst`, because a publish can bring
