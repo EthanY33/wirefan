@@ -952,6 +952,7 @@ describe("when the network may be back", () => {
     vi.useFakeTimers();
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -998,7 +999,7 @@ describe("when the network may be back", () => {
     const { h, win, c, retries } = await waitingClient();
     await vi.advanceTimersByTimeAsync(1_500);
     win.fire(type, persisted);
-    win.fire(type, persisted);
+    if (type !== "pageshow") win.fire(type, persisted); // a page returns only once
     expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
     expect(vi.getTimerCount()).toBe(1); // in place of the old retry, not next to it
     await vi.advanceTimersByTimeAsync(299);
@@ -1045,6 +1046,22 @@ describe("when the network may be back", () => {
     vi.setSystemTime(Date.now() + jump); // the timers do not notice
     win.fire("online");
     expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
+    c.close();
+  });
+
+  it("dials soon after the page returns from a cache in which its timers stood still", async () => {
+    const { h, win, c, retries } = await waitingClient();
+    await vi.advanceTimersByTimeAsync(1_500);
+    // A minute away. Firefox and Safari stop the timers of a cached page, but
+    // not performance.now(), so the retry looks overdue with 13.5 s to go.
+    const now = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => now() + 60_000);
+    win.fire("visibilitychange");
+    win.fire("pageshow", true);
+    expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.sockets).toHaveLength(8);
     c.close();
   });
 
