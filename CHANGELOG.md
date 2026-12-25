@@ -141,8 +141,9 @@ exactly what that covers.
 - `wirefan keys create --name NAME`, `wirefan keys list` and
   `wirefan keys revoke ID` manage API keys on a running server, so the admin
   API no longer needs a `curl` request written by hand. They find the admin
-  token where the server keeps it and never print it. `--json` prints the
-  server's answer for a script. In the Docker image,
+  token where the server keeps it and never print it. If the admin listener is
+  not on `127.0.0.1:6060`, pass its address with `--admin-addr`. `--json` prints
+  the server's answer for a script. In the Docker image,
   `docker exec wirefan /wirefan keys create --name app` works as it is.
 - `wirefan db backup [--db-path FILE] DEST` copies the key database to a new
   file while the server keeps running, and checks the copy.
