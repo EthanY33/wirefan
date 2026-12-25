@@ -145,14 +145,11 @@ exactly what that covers.
   `wirefan keys revoke ID` manage API keys on a running server, without a
   `curl` request written by hand. Only a key with `scopes` and a new secret
   still need one, and section 6 of `docs/DEPLOY.md` has both. The commands
-  find the admin token where the server keeps it and never print it. `--json`
-  prints the server's answer for a script. In the Docker image,
-  `wirefan keys revoke ID` manage API keys on a running server, so the admin
-  API no longer needs a `curl` request written by hand. They find the admin
-  token where the server keeps it and never print it. If the admin listener is
-  not on `127.0.0.1:6060`, pass its address with `--admin-addr`. `--json` prints
-  the server's answer for a script. In the Docker image,
-  `docker exec wirefan /wirefan keys create --name app` works as it is.
+  find the admin token where the server keeps it and never print it. If the
+  admin listener is not on `127.0.0.1:6060`, pass its address with
+  `--admin-addr`. `--json` prints the server's answer for a script. In the
+  Docker image, `docker exec wirefan /wirefan keys create --name app` works as
+  it is.
 - `wirefan db backup [--db-path FILE] DEST` copies the key database to a new
   file while the server keeps running, and checks the copy.
   `wirefan db check FILE` says whether a file is an intact key database that
@@ -168,11 +165,10 @@ exactly what that covers.
 - The log now records API key changes and failed admin logins: one line for
   each key created (`key.create`), given a new secret (`key.rotate`) or revoked
   (`key.revoke`), and a warning for each request without the right admin token
-  (`admin.auth_failed`).
-  Each carries `audit=true` and the caller's address, never a secret or a
-  token. Control characters and Unicode noncharacters in a key name or a path
-  are logged as `?`. `docs/DEPLOY.md` section 10 lists the fields and how to
-  filter for them.
+  (`admin.auth_failed`). Each carries `audit=true` and the caller's address,
+  never a secret or a token. Control characters and Unicode noncharacters in a
+  key name or a path are logged as `?`. `docs/DEPLOY.md` section 10 lists the
+  fields and how to filter for them.
 - `--log-level` (`debug`, `info`, `warn` or `error`; default `info`) and
   `--log-format` (`text` or `json`; default `text`). `debug` adds a line
   with the error that ended each connection, and `json` writes one object
