@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/EthanY33/wirefan/internal/auth"
@@ -505,6 +506,43 @@ func mustPrefix(t *testing.T, s string) netip.Prefix {
 		t.Fatalf("ParsePrefix(%q): %v", s, err)
 	}
 	return p
+}
+
+// TestFailedUpgradesCannotFloodLog: the id of a key is public in a web page, and
+// whoever has it can make upgrades fail as fast as they like. Each one used to
+// write a warning. journald drops what a service logs above a rate, so a flood of
+// them cost the audit lines that came in between. A server that keeps refusing
+// upgrades still has to say so.
+func TestFailedUpgradesCannotFloodLog(t *testing.T) {
+	logs := captureLogs(t)
+	s := store.NewMemory()
+	k, err := s.CreateKey(context.Background(), "t", "no-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The clock in here is fake and stands still while the requests are served.
+	synctest.Test(t, func(t *testing.T) {
+		h := NewUpgradeHandler(newUpgradeDeps(t, s, nil, hub.New()))
+		warnings := func(requests int) int {
+			t.Helper()
+			before := strings.Count(logs.String(), "ws upgrade failed")
+			for i := 0; i < requests; i++ {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/connect?key="+k.ID, nil))
+				if rec.Code != http.StatusUpgradeRequired {
+					t.Fatalf("a plain GET got status %d, want %d", rec.Code, http.StatusUpgradeRequired)
+				}
+			}
+			return strings.Count(logs.String(), "ws upgrade failed") - before
+		}
+		if n := warnings(1000); n != 10 {
+			t.Errorf("1000 failed upgrades wrote %d warnings, want 10", n)
+		}
+		time.Sleep(time.Second)
+		if n := warnings(1000); n != 1 {
+			t.Errorf("1000 more a second later wrote %d warnings, want 1", n)
+		}
+	})
 }
 
 // TestUpgradeRefusedWhileDraining: once shutdown starts, new upgrades get a
