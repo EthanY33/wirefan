@@ -113,7 +113,6 @@ function pickChannel(raw) {
 let client = null;            // WirefanClient while connecting, live or reconnecting
 let connState = 'idle';       // idle | connecting | live | reconnecting | closed | error | badkey
 let connDetail = null;
-let dialHint = null;          // what the /v1/connect probe learned about a failing first dial
 let mySid = null;
 let demoSubscribed = false;
 let statsSubscribed = false;
@@ -337,7 +336,6 @@ async function connect(key) {
   if (client) dropClient();
   userClosed = false;
   activeKey = key;
-  dialHint = null;
   statsState = 'waiting';
   clearTimeout(statsRetryTimer);
   let everConnected = false;
@@ -348,6 +346,9 @@ async function connect(key) {
     // "could not reach" state instead of retrying forever.
     reconnect: { maxAttempts: MAX_ATTEMPTS },
     webSocket: TapSocket,
+    // Off by default for an injected WebSocket. Without it the page could not
+    // tell a revoked key from a server that is down.
+    fetch: window.fetch,
   });
   client = c;
   els.kvEndpoint.textContent = endpointFor(key);
@@ -361,7 +362,6 @@ async function connect(key) {
   c.on('connected', ({ socketId, reconnected }) => {
     if (client !== c) return;
     everConnected = true;
-    dialHint = null;
     mySid = socketId;
     els.kvSocket.textContent = socketId;
     diagram.setMe(short(socketId));
@@ -402,17 +402,10 @@ async function connect(key) {
       bcHello();
     }
   });
-  c.on('reconnecting', ({ attempt, delayMs }) => {
+  c.on('reconnecting', ({ attempt, delayMs, hint }) => {
     if (client !== c) return;
-    if (!everConnected) {
-      // The first dial failed. A WebSocket handshake that fails shows the
-      // page nothing but a close, so ask the server once why (see
-      // diagnoseFirstFailure) while the client keeps retrying.
-      setConnState('connecting', { phase: 'dial', attempt });
-      if (attempt === 1) diagnoseFirstFailure(c, key);
-      return;
-    }
-    setConnState('reconnecting', { attempt, delayMs });
+    if (everConnected) setConnState('reconnecting', { attempt, delayMs });
+    else setConnState('connecting', { phase: 'dial', attempt, hint });
   });
   c.on('disconnected', ({ willReconnect, code: closeCode }) => {
     if (client !== c) return;
@@ -431,13 +424,14 @@ async function connect(key) {
     if (client !== c) return;
     client = null;
     resetSession();
-    setConnState(reason === 'exhausted' ? 'closed' : 'idle');
+    if (reason === 'key-revoked' || reason === 'auth-failed') setConnState('badkey');
+    else setConnState(reason === 'exhausted' ? 'closed' : 'idle');
   });
 
   try {
     await c.connect();
   } catch (_) {
-    // "closed" or diagnoseFirstFailure already told the visitor what happened.
+    // "closed" already told the visitor what happened.
     return;
   }
   if (client !== c) return;
@@ -524,33 +518,6 @@ async function subscribeWithRetry(c, channel, handler, onRetry) {
       await sleep(Math.min(8000, 500 * 2 ** attempt) * (0.75 + Math.random() * 0.5));
     }
   }
-}
-
-// /v1/connect checks the key before anything else, and a plain GET with a
-// good key gets 426 (it is not an upgrade), so one GET after a failed first
-// dial tells a revoked key (401) from the per-IP cap (429), a 503 or a
-// server that is simply down (no answer). A 503 is either a restarting
-// server (body `draining`) or an unreadable key store (body `key store
-// unavailable`); only the first is named as a restart.
-async function diagnoseFirstFailure(c, key) {
-  let status = 0;
-  let body = '';
-  try {
-    const res = await fetch(`/v1/connect?key=${encodeURIComponent(key)}`, { cache: 'no-store' });
-    status = res.status;
-    body = (await res.text()).trim();
-  } catch (_) { /* network down: the reconnect loop keeps trying */ }
-  if (client !== c || c.state === 'connected') return;
-  if (status === 401) {
-    client = null;
-    c.close();
-    resetSession();
-    setConnState('badkey');
-    return;
-  }
-  if (status === 429) dialHint = 'ipcap';
-  else if (status === 503 && body === 'draining') dialHint = 'draining';
-  if (dialHint) renderOverlay();
 }
 
 // Explicit close: the library never reconnects after this.
@@ -749,10 +716,10 @@ function renderOverlay() {
       tone = 'wait';
       title = 'Connecting';
       body = 'Opening a WebSocket to the server.';
-      if (d.phase === 'dial' && dialHint === 'ipcap') {
+      if (d.hint === 'ip-cap') {
         title = 'Too many connections from your network';
         body = 'The server caps open connections per address. Close a few demo tabs and this one will connect.';
-      } else if (d.phase === 'dial' && dialHint === 'draining') {
+      } else if (d.hint === 'draining') {
         title = 'The server is restarting';
         body = 'It should be back in a few seconds. This tab keeps trying.';
       } else if (d.phase === 'dial') {

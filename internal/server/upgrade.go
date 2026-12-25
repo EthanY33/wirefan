@@ -262,16 +262,26 @@ func clientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 	return raStr
 }
 
+// refuse answers a /v1/connect request that gets no WebSocket. The header lets
+// a page on another origin read why: a browser tells a page nothing about a
+// refused upgrade, so the JS client asks again with a plain GET, and without
+// the header it could not tell a revoked key from a server that is down. "*"
+// is safe here, because key ids are public and these replies hold no secret.
+func refuse(w http.ResponseWriter, msg string, status int) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	http.Error(w, msg, status)
+}
+
 func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.deps.Draining != nil && h.deps.Draining() {
 		metrics.UpgradeRej.WithLabelValues("draining").Inc()
-		http.Error(w, "draining", http.StatusServiceUnavailable)
+		refuse(w, "draining", http.StatusServiceUnavailable)
 		return
 	}
 	keyID := r.URL.Query().Get("key")
 	if keyID == "" {
 		metrics.UpgradeRej.WithLabelValues("bad_key").Inc()
-		http.Error(w, "missing key", http.StatusUnauthorized)
+		refuse(w, "missing key", http.StatusUnauthorized)
 		return
 	}
 	k, err := h.deps.Store.LookupKey(r.Context(), keyID)
@@ -286,12 +296,12 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			metrics.UpgradeRej.WithLabelValues("store_error").Inc()
 			slog.Error("upgrade: lookup key", "err", err)
 		}
-		http.Error(w, "key store unavailable", http.StatusServiceUnavailable)
+		refuse(w, "key store unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if err != nil || k.RevokedAt != nil {
 		metrics.UpgradeRej.WithLabelValues("bad_key").Inc()
-		http.Error(w, "invalid key", http.StatusUnauthorized)
+		refuse(w, "invalid key", http.StatusUnauthorized)
 		return
 	}
 
@@ -305,7 +315,7 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.ipCount[ip] >= h.ipCap {
 		h.ipMu.Unlock()
 		metrics.UpgradeRej.WithLabelValues("phantom_cap").Inc()
-		http.Error(w, "too many connections from this IP", http.StatusTooManyRequests)
+		refuse(w, "too many connections from this IP", http.StatusTooManyRequests)
 		return
 	}
 	h.ipCount[ip]++

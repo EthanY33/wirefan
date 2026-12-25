@@ -44,11 +44,17 @@ async function freePorts(): Promise<[number, number]> {
 }
 
 export class TestServer {
+  readonly #env: Record<string, string>;
   #port = 0;
   #adminPort = 0;
   #stateDir = "";
   #proc: ChildProcess | null = null;
   #log = "";
+
+  /** `env` adds to the server's environment, for example WIREFAN_IP_CAP. */
+  constructor(env: Record<string, string> = {}) {
+    this.#env = env;
+  }
 
   /** The public listener: the demo page, /v1/connect and /v1/auth/sign. */
   get url(): string {
@@ -82,6 +88,7 @@ export class TestServer {
       {
         env: {
           ...process.env,
+          ...this.#env,
           WIREFAN_ADMIN_TOKEN: ADMIN_TOKEN,
           WIREFAN_STATE_DIR: this.#stateDir,
         },

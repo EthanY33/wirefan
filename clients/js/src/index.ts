@@ -158,7 +158,24 @@ export interface WebSocketLike {
 
 export type WebSocketConstructor = new (url: string) => WebSocketLike;
 
+/** The part of `fetch` the client uses. The platform's own one fits. */
+export type FetchLike = (
+  url: string,
+  init: { signal: AbortSignal; cache: "no-store" },
+) => Promise<{ readonly status: number; text(): Promise<string> }>;
+
+const WS_CONNECTING = 0;
 const WS_OPEN = 1;
+
+/**
+ * Stop listening to a socket. An error handler that does nothing stays on it:
+ * the `ws` package fires `error` when a socket is closed while it is still
+ * connecting, and Node exits when nothing handles that.
+ */
+function detach(ws: WebSocketLike): void {
+  ws.onopen = ws.onmessage = ws.onclose = null;
+  ws.onerror = () => {};
+}
 
 // ---------------------------------------------------------------------------
 // Options
@@ -207,6 +224,14 @@ export interface WirefanClientOptions {
   authorize?: AuthorizeFn;
   /** WebSocket implementation. Defaults to globalThis.WebSocket. */
   webSocket?: WebSocketConstructor;
+  /**
+   * How the client finds out why the server refuses its dials. A WebSocket
+   * does not say, so from the second failed dial in a row on, the client also
+   * sends a plain GET for the connect URL and reads the answer
+   * (docs/PROTOCOL.md §3.2). Defaults to the global fetch, or to no request
+   * when `webSocket` is injected; `false` sends none.
+   */
+  fetch?: FetchLike | false;
   /** Reconnect tuning, or `false` to disable automatic reconnection. */
   reconnect?: ReconnectOptions | false;
   /** How long to wait for a subscribe/unsubscribe ack. Default 10 000 ms. */
@@ -225,7 +250,8 @@ export interface WirefanClientOptions {
    * the attempt is abandoned and fed to the normal reconnect path. Bounds the
    * whole handshake (TCP + upgrade + first frame), so a load balancer that
    * completes the 101 upgrade but never reaches a backend cannot wedge the
-   * client in "connecting" forever. Default 10 000 ms.
+   * client in "connecting" forever. The request described at `fetch` gets the
+   * same limit. Default 10 000 ms.
    */
   handshakeTimeoutMs?: number;
   /** Random source for backoff jitter; injectable for deterministic tests. */
@@ -262,8 +288,13 @@ export interface ClientEvents {
   connected: { socketId: string; reconnected: boolean };
   /** The transport dropped. `willReconnect` says whether a retry is scheduled. */
   disconnected: { code?: number; reason?: string; willReconnect: boolean };
-  /** A reconnect attempt is scheduled. */
-  reconnecting: { attempt: number; delayMs: number };
+  /**
+   * A reconnect attempt is scheduled. `hint` is why the server refused the
+   * last dials, when it said so (see `fetch` in WirefanClientOptions):
+   * "ip-cap" for too many connections from this address, "draining" for a
+   * server that is shutting down.
+   */
+  reconnecting: { attempt: number; delayMs: number; hint?: "ip-cap" | "draining" };
   /**
    * Channels restored after a reconnect: one event for the first pass over
    * every channel, then one per channel whose resubscribe needed a retry.
@@ -275,8 +306,13 @@ export interface ClientEvents {
    * will be retried, and the definitive refusal that drops a channel).
    */
   error: Error;
-  /** The client is permanently closed (explicit close() or retries exhausted). */
-  closed: { reason: "explicit" | "exhausted" };
+  /**
+   * The client is permanently closed: by close() ("explicit"), with its
+   * reconnect attempts used up ("exhausted"), because the server closed the
+   * connection over a revoked key ("key-revoked"), or because the server
+   * refuses its key ("auth-failed").
+   */
+  closed: { reason: "explicit" | "exhausted" | "key-revoked" | "auth-failed" };
 }
 
 type Handler<T> = (payload: T) => void;
@@ -285,10 +321,10 @@ type Handler<T> = (payload: T) => void;
 export interface Subscription {
   readonly channel: string;
   /**
-   * True until `unsubscribe()` is called, the client closes (explicitly or
-   * with reconnect attempts exhausted), or a resubscribe after a reconnect
-   * is definitively refused and the channel dropped. Once false it stays
-   * false, even if the channel is subscribed again later.
+   * True until `unsubscribe()` is called, the client closes (for any of the
+   * reasons on the `closed` event), or a resubscribe after a reconnect is
+   * definitively refused and the channel dropped. Once false it stays false,
+   * even if the channel is subscribed again later.
    */
   readonly active: boolean;
   /**
@@ -389,6 +425,16 @@ const DEFAULT_RECONNECT: Required<ReconnectOptions> = {
   maxAttempts: Number.POSITIVE_INFINITY,
 };
 
+/**
+ * The reasons the server gives with close code 1008 that no retry can fix, and
+ * what `closed` reports for each (docs/PROTOCOL.md section 8). The code alone
+ * does not decide it: a slow consumer is closed with 1008 too and has to come
+ * back.
+ */
+const FINAL_CLOSE_REASONS = new Map<string, ClientEvents["closed"]["reason"]>([
+  ["key revoked", "key-revoked"],
+]);
+
 function needsToken(channel: string): boolean {
   return channel.startsWith("private-") || channel.startsWith("presence-");
 }
@@ -430,6 +476,7 @@ export class WirefanClient {
   readonly #url: string;
   readonly #authorize: AuthorizeFn | undefined;
   readonly #WS: WebSocketConstructor;
+  readonly #fetch: FetchLike | false;
   readonly #reconnect: Required<ReconnectOptions> | false;
   readonly #ackTimeoutMs: number;
   readonly #authorizeTimeoutMs: number;
@@ -447,6 +494,12 @@ export class WirefanClient {
    */
   #everConnected = false;
   #attempt = 0;
+  /** Dials in a row that ended before their `connected` frame. */
+  #failedDials = 0;
+  /** The request asking the server why dials fail, while one is out. */
+  #question: { abort: AbortController; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** What the last answer said, until a dial gets through. */
+  #hint: ClientEvents["reconnecting"]["hint"];
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   #handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -476,6 +529,10 @@ export class WirefanClient {
       );
     }
     this.#WS = WS;
+    // Browsers refuse to run the global one as a method of anything else.
+    this.#fetch =
+      options.fetch ??
+      (options.webSocket ? false : (url, init) => globalThis.fetch(url, init));
     this.#reconnect =
       options.reconnect === false
         ? false
@@ -543,7 +600,8 @@ export class WirefanClient {
   /**
    * Open the connection. Resolves once the server's `connected` frame arrives.
    * With reconnect enabled the promise stays pending across failed attempts
-   * and rejects only when retries are exhausted or the client is closed.
+   * and rejects only when retries are exhausted, the server refuses or revokes
+   * the key, or the client is closed.
    */
   connect(): Promise<void> {
     if (this.#closed) {
@@ -569,24 +627,33 @@ export class WirefanClient {
    */
   close(): void {
     if (this.#closed) return;
+    this.#end("explicit", new ConnectionClosedError("client closed"));
+  }
+
+  /**
+   * The one way a client ends for good, whatever the reason. Nothing that
+   * could dial or call the app again may outlive it.
+   */
+  #end(reason: ClientEvents["closed"]["reason"], err: ConnectionClosedError): void {
     this.#closed = true;
     if (this.#reconnectTimer !== null) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;
     }
     this.#clearHandshakeTimer();
+    this.#dropQuestion();
     const ws = this.#ws;
     this.#ws = null;
     if (ws) {
-      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      detach(ws);
       try {
         ws.close(1000, "client-close");
       } catch {
         // Closing an already-failed socket may throw; the socket is gone either way.
       }
     }
-    this.#failPending(new ConnectionClosedError("client closed"));
-    this.#rejectConnectWaiters(new ConnectionClosedError("client closed"));
+    this.#failPending(err);
+    this.#rejectConnectWaiters(err);
     this.#socketId = null;
     for (const rec of this.#channels.values()) {
       this.#cancelRetry(rec);
@@ -594,10 +661,11 @@ export class WirefanClient {
     }
     this.#channels.clear();
     this.#setState("closed");
-    this.#emit("closed", { reason: "explicit" });
+    this.#emit("closed", { reason });
   }
 
   #dial(): void {
+    if (this.#closed) return; // by a listener for the "connecting" state
     let ws: WebSocketLike;
     try {
       ws = new this.#WS(this.#url);
@@ -612,16 +680,10 @@ export class WirefanClient {
       this.#onDrop(ev.code, ev.reason);
     };
     ws.onerror = () => {
-      // Some implementations fire error without close on dial failure.
-      // The close handler is the single drop path; force it if needed.
-      if (this.#ws !== ws) return;
-      if (ws.readyState !== WS_OPEN) {
-        try {
-          ws.close();
-        } catch {
-          // Already closed.
-        }
-      }
+      // In a browser the socket is closed by now and `close` comes next.
+      // Node 22 reports a failed dial with this event alone: the socket stays
+      // in CONNECTING, and calling close() on it only fires this again.
+      if (this.#ws === ws && ws.readyState === WS_CONNECTING) this.#onDrop(1006);
     };
     // The connection is not usable until the `connected` frame (§3.3);
     // onopen is intentionally not treated as "ready".
@@ -634,7 +696,7 @@ export class WirefanClient {
       if (this.#ws !== ws || this.#state === "connected") return;
       // Detach handlers first so ws.close() cannot re-enter #onDrop; then
       // route through #onDrop once so backoff/maxAttempts work unchanged.
-      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      detach(ws);
       try {
         ws.close(4000, "handshake-timeout");
       } catch {
@@ -688,6 +750,9 @@ export class WirefanClient {
     const reconnected = this.#everConnected;
     this.#everConnected = true;
     this.#attempt = 0;
+    this.#failedDials = 0;
+    this.#dropQuestion();
+    this.#hint = undefined;
     this.#setState("connected");
     if (frame.version !== "v1") {
       this.#emit(
@@ -835,7 +900,7 @@ export class WirefanClient {
     this.#clearHandshakeTimer();
     const ws = this.#ws;
     this.#ws = null;
-    if (ws) ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    if (ws) detach(ws);
     this.#socketId = null;
     this.#failPending(
       new ConnectionClosedError("connection dropped", code, reason),
@@ -852,31 +917,94 @@ export class WirefanClient {
       this.#cancelRetry(rec);
     }
 
+    // A dial that failed, not a live connection that dropped.
+    if (this.#state !== "connected") this.#failedDials += 1;
+
+    const final = code === 1008 ? FINAL_CLOSE_REASONS.get(reason ?? "") : undefined;
     const canRetry =
-      this.#reconnect !== false && this.#attempt + 1 <= this.#reconnect.maxAttempts;
+      final === undefined &&
+      this.#reconnect !== false &&
+      this.#attempt + 1 <= this.#reconnect.maxAttempts;
     this.#emit("disconnected", { willReconnect: canRetry, ...(code !== undefined ? { code } : {}), ...(reason ? { reason } : {}) });
 
+    if (this.#closed) return; // a listener called close(), here and below
+
     if (!canRetry) {
-      this.#closed = true;
-      this.#rejectConnectWaiters(
-        new ConnectionClosedError("reconnect attempts exhausted", code, reason),
-      );
-      for (const rec of this.#channels.values()) rec.holders.clear();
-      this.#channels.clear();
-      this.#setState("closed");
-      this.#emit("closed", { reason: "exhausted" });
+      const why = final
+        ? `the server no longer accepts the API key: ${reason}`
+        : "reconnect attempts exhausted";
+      this.#end(final ?? "exhausted", new ConnectionClosedError(why, code, reason));
       return;
     }
 
     this.#attempt += 1;
     const delayMs = this.#backoffDelay(this.#attempt);
     this.#setState("reconnecting");
-    this.#emit("reconnecting", { attempt: this.#attempt, delayMs });
+    if (this.#closed) return;
+    this.#emit("reconnecting", {
+      attempt: this.#attempt,
+      delayMs,
+      ...(this.#hint ? { hint: this.#hint } : {}),
+    });
+    if (this.#closed) return;
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
-      if (this.#closed) return;
       this.#dial();
     }, delayMs);
+    if (this.#failedDials >= 2) void this.#askWhy();
+  }
+
+  /**
+   * Ask the server why dials keep failing. It gives a plain GET for the
+   * connect URL the answer it gave the upgrade (docs/PROTOCOL.md §3.2), and a
+   * GET's answer can be read. There is one request at a time, and the retries
+   * go on without waiting for it.
+   */
+  async #askWhy(): Promise<void> {
+    const fetch = this.#fetch; // called on its own, see the constructor
+    if (!fetch || this.#question) return;
+    const abort = new AbortController();
+    const question = {
+      abort,
+      timer: setTimeout(() => this.#dropQuestion(), this.#handshakeTimeoutMs),
+    };
+    this.#question = question;
+    let status = 0;
+    let body = "";
+    try {
+      const res = await fetch(this.#url.replace(/^ws/, "http"), {
+        signal: abort.signal,
+        cache: "no-store",
+      });
+      body = (await res.text()).trim();
+      status = res.status;
+    } catch {
+      // No answer. That says nothing about the key.
+    }
+    // Dropped: the client connected or closed meanwhile, or time ran out.
+    if (this.#question !== question) return;
+    this.#dropQuestion();
+    if (status === 0) return; // and the last hint still stands
+    // The body has to match, because a login proxy in front of the server
+    // answers 401 as well, and that one can pass.
+    if (status === 401 && body === "invalid key") {
+      this.#end(
+        "auth-failed",
+        new ConnectionClosedError("the server refused the API key: it is unknown or revoked"),
+      );
+      return;
+    }
+    if (status === 429) this.#hint = "ip-cap";
+    else if (status === 503 && body === "draining") this.#hint = "draining";
+    else this.#hint = undefined;
+  }
+
+  #dropQuestion(): void {
+    const question = this.#question;
+    if (!question) return;
+    this.#question = null;
+    clearTimeout(question.timer);
+    question.abort.abort();
   }
 
   /** Exponential backoff with jitter for the given 1-based attempt. */

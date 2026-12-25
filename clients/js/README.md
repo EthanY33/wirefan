@@ -50,6 +50,13 @@ client.close();
 - If that interrupted attempt was your own `subscribe()` call and the client has reconnected by the time it fails, the call adopts the resubscribe instead of rejecting: it resolves with your handler attached once the channel is confirmed on the new connection, or rejects with the refusal if the server turns it down (the same error the `error` event reports, even when the refusal lands before the interrupted attempt fails). It rejects with `ConnectionClosedError` only when the client is not connected again yet, and then your handler is removed.
 - An explicit `close()` never reconnects and is terminal: construct a new client to connect again.
 - If `reconnect.maxAttempts` consecutive attempts fail, the client emits `closed` with reason `"exhausted"` and stops. The client is then permanently closed, exactly as with `reconnect: false` above.
+- A key that the server no longer accepts ends the client for good too, because no retry can fix that:
+  - The key is revoked while the client is connected (close `1008`, reason `key revoked`): `disconnected` with `willReconnect: false`, then `closed` with reason `"key-revoked"`.
+  - The server refuses the key when the client dials (`401 invalid key`): `closed` with reason `"auth-failed"`. The client finds this out only after its second failed dial in a row (see below). With `reconnect: false` it has given up by then, and with a `maxAttempts` of 1 or 2 it may have; it then closes with `"exhausted"` instead.
+
+  Either way a pending `connect()` rejects with `ConnectionClosedError`, and you need a new client with a valid key. A `1008` with another reason, such as `slow consumer`, is retried like any other disconnect.
+- A refused WebSocket does not say why, so the client asks. From the second failed dial in a row on, it also sends a plain `GET` to the http(s) form of the connect URL and reads the answer ([docs/PROTOCOL.md](../../docs/PROTOCOL.md) section 3.2), while the retries go on. Only `401 invalid key` ends the client. `429` and `503 draining` put a `hint` on the `reconnecting` events that follow: `"ip-cap"` (too many connections from this address) or `"draining"` (the server is shutting down). After any other answer, or none, the client just keeps retrying.
+- That request goes through the global `fetch`. Pass your own function as the `fetch` option, or `false` to send no request at all; the client then retries a refused key until its attempts run out. With an injected `webSocket` it is off unless you pass `fetch` as well. If the page has a Content-Security-Policy, its `connect-src` must allow the `https://` form of the server's address next to the `wss://` one, or the browser blocks the request and the client keeps retrying. On a page from another origin than the server it needs a wirefan newer than 1.0.2: a browser does not show the page the answer of an older one, so there the client keeps retrying.
 - Keepalive: the server pings every 30 s and disconnects a peer that does not answer a ping within 10 s. Browsers and Node answer pings automatically (below the JavaScript API), so a healthy idle connection stays up with no work on your part and no application-level heartbeat. If the connection does die (proxy timeout, network change, a peer that stopped answering), the close event triggers the reconnect path above.
 - Delivery is at-most-once and only per-subscriber FIFO is guaranteed. A reconnect window loses whatever was published while you were away; there is no replay.
 
@@ -80,11 +87,11 @@ The callback runs once per subscribe attempt, including automatic resubscribes. 
 ```js
 client.on("connected",    ({ socketId, reconnected }) => {}); // reconnected is false for the first successful connection
 client.on("disconnected", ({ code, reason, willReconnect }) => {});
-client.on("reconnecting", ({ attempt, delayMs }) => {});
+client.on("reconnecting", ({ attempt, delayMs, hint }) => {}); // hint: "ip-cap" | "draining" | undefined
 client.on("resubscribed", ({ channels }) => {}); // after the restore pass, then once per channel a retry restored
 client.on("state",        ({ state, previous }) => {}); // idle|connecting|connected|reconnecting|closed
 client.on("error",        (err) => {});  // server errors not tied to an in-flight call, and resubscribe failures
-client.on("closed",       ({ reason }) => {}); // "explicit" | "exhausted"
+client.on("closed",       ({ reason }) => {}); // "explicit" | "exhausted" | "key-revoked" | "auth-failed"
 ```
 
 Every `on()` returns an unsubscribe function. `reconnected` stays false on the first successful connection even when earlier dials failed; it is true only after a connection that had been up drops and comes back.
@@ -111,6 +118,8 @@ Node 22+ is required and enables the global `WebSocket` by default; nothing to c
 import WebSocket from "ws";
 const client = new WirefanClient({ url, key, webSocket: WebSocket });
 ```
+
+Pass `fetch` next to it if the client should still ask why the server refuses it (see [Reconnect semantics](#reconnect-semantics-read-this)).
 
 ## Tests
 

@@ -66,18 +66,27 @@ describe.skipIf(!enabled)("demo page in Chrome", { timeout: 180_000 }, () => {
 
   /**
    * Open the page as a new visitor. Each one has a browser profile of its own,
-   * so nothing can pass between two of them except through the server.
+   * so nothing can pass between two of them except through the server. With an
+   * `answer`, that is what the page hears when it asks why it is refused.
    */
-  async function visit(keyId = key): Promise<Page> {
+  async function visit(
+    keyId = key,
+    to = server,
+    answer?: { status: number; body: string },
+  ): Promise<Page> {
     const context = await browser!.newContext();
     const errors: string[] = [];
     visitors.push({ context, errors });
     await context.tracing.start({ screenshots: true, snapshots: true });
     // The page loads its fonts from Google. The test must not need the internet.
-    await context.route((url) => url.origin !== server.url, (route) => route.abort());
+    await context.route((url) => url.hostname !== "127.0.0.1", (route) => route.abort());
+    if (answer) {
+      // Only the plain GET. A route does not see WebSockets.
+      await context.route((url) => url.pathname === "/v1/connect", (route) => route.fulfill(answer));
+    }
     const page = await context.newPage();
     page.on("pageerror", (err) => errors.push(err.stack ?? err.message));
-    await page.goto(`${server.url}/?key=${keyId}`);
+    await page.goto(`${to.url}/?key=${keyId}`);
     return page;
   }
 
@@ -140,6 +149,53 @@ describe.skipIf(!enabled)("demo page in Chrome", { timeout: 180_000 }, () => {
     const page = await visit(id);
     await shows(page, "#statusText", "Key rejected");
     await shows(page, "#overlayTitle", "This demo link's key is no longer valid");
+  });
+
+  it("names a restart when the server says that it is shutting down", async () => {
+    // The key makes its dials fail, as they do on a server that shuts down. A
+    // page cannot see why, so it goes by the answer alone.
+    const page = await visit("nope", server, { status: 503, body: "draining\n" });
+    await shows(page, "#overlayTitle", "The server is restarting");
+  });
+
+  it("says so when the key is revoked while the page is open", async () => {
+    const { id } = await server.createKey("revoked while open");
+    const page = await visit(id);
+    await isLive(page);
+    await server.revokeKey(id);
+    await shows(page, "#statusText", "Key rejected");
+    await shows(page, "#overlayTitle", "This demo link's key is no longer valid");
+  });
+
+  describe("with a second server that allows one connection per address", () => {
+    const capped = new TestServer({ WIREFAN_IP_CAP: "1" });
+    beforeAll(() => capped.start(), 120_000);
+    afterAll(() => capped.remove(), 120_000);
+
+    it("names the connection cap when that is what keeps it out", async () => {
+      const { id } = await capped.createKey("capped");
+      await isLive(await visit(id, capped));
+      const second = await visit(id, capped);
+      await shows(second, "#overlayTitle", "Too many connections from your network");
+    });
+
+    it("lets a page on another origin find out that its key is refused", async () => {
+      const page = await visit();
+      // The library with its own defaults, as an app would use it. This is a
+      // string because vitest would rewrite the import in a function.
+      const reason = await page.evaluate(`(async () => {
+        const { WirefanClient } = await import("/wirefan-client.js");
+        const client = new WirefanClient({
+          url: "${capped.url}",
+          key: "nope",
+          reconnect: { maxAttempts: 8 },
+        });
+        const closed = new Promise((resolve) => client.on("closed", resolve));
+        client.connect().catch(() => {});
+        return (await closed).reason;
+      })()`);
+      expect(reason).toBe("auth-failed");
+    });
   });
 
   // Last, because it takes the server away.

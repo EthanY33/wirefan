@@ -338,7 +338,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   `X-Forwarded-For`, per-IP cap and per-address rate limit (IPv6 by /64).
 - `internal/server/auth_refusal_test.go`: the refusing side of the
   credential checks (wrong secret, revoked key, wrong admin token,
-  disallowed Origin, replayed token).
+  disallowed Origin, replayed token), and which refusals a page on another
+  origin can read.
 - `internal/server/server_test.go`: request read and response write
   timeouts on the listeners New builds, and WebSockets outliving them.
 - `internal/server/store_error_test.go`: a key store read failure answers
@@ -401,8 +402,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   root; skipped with a notice otherwise).
 - `clients/js/test/demo-page.test.ts`: the embedded demo page in a real
   Chrome, against the same binary: connecting, a pulse between two visitors,
-  the publish cap, a revoked key, a server restart. Runs only with
-  `WIREFAN_BROWSER_TEST=1`, which CI sets.
+  the publish cap, a revoked key, the per-IP cap, a server restart. Runs only
+  with `WIREFAN_BROWSER_TEST=1`, which CI sets.
 
 Run subsets:
 

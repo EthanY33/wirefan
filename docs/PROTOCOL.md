@@ -60,6 +60,13 @@ answers the first one that fails with a plain-text HTTP response:
 Because the key is checked first, a plain GET without upgrade headers
 gets 401 rather than 426 when its key is missing or invalid.
 
+A browser does not tell a page why its WebSocket was refused, but the page
+can send the same request as a plain GET and read the answer. The 401, 429
+and 503 replies in this table carry `Access-Control-Allow-Origin: *`, so
+that also works for a page on another origin. The replies of checks 3 and
+4 do not. `invalid key` is final for that key; retry after any other
+answer, with backoff.
+
 For the 429 check the source IP is the TCP peer address or, when the peer
 is listed in `WIREFAN_TRUSTED_PROXIES`, the rightmost `X-Forwarded-For`
 hop not in that list. Repeated `X-Forwarded-For` header lines are read as

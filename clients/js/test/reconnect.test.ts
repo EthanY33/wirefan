@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AckTimeoutError,
   AuthorizeTimeoutError,
@@ -6,6 +6,7 @@ import {
   WirefanClient,
   WirefanError,
   type ChannelEvent,
+  type FetchLike,
   type Subscription,
   type WirefanState,
 } from "../src/index.js";
@@ -30,6 +31,23 @@ function makeClient(
     random: () => 0.5, // deterministic jitter midpoint
     ...extra,
   });
+}
+
+/** Every lifecycle event the client emits from here on, in order. */
+function record(c: WirefanClient): [string, unknown][] {
+  const seen: [string, unknown][] = [];
+  for (const name of ["connected", "disconnected", "reconnecting", "closed"] as const) {
+    c.on(name, (ev: unknown) => seen.push([name, ev]));
+  }
+  return seen;
+}
+
+/** What connect() ended with: null once connected, or the error. */
+function outcomeOf(c: WirefanClient): Promise<unknown> {
+  return c.connect().then(
+    () => null,
+    (e: unknown) => e,
+  );
 }
 
 describe("reconnect", () => {
@@ -400,6 +418,60 @@ describe("reconnect", () => {
     expect(c.state).toBe("closed");
   });
 
+  it("notices a failed dial that fires only an error event, as in Node 22", async () => {
+    const h = new FakeWSHarness();
+    let errors = 0;
+    h.onDial = (ws, i) => {
+      if (i > 0) return autoAccept(ws, `SID${i}`);
+      // The socket stays in CONNECTING, no close event comes, and close()
+      // fires error again.
+      ws.close = () => {
+        errors += 1;
+        ws.onerror?.();
+      };
+      ws.close();
+    };
+    const c = makeClient(h); // with the default handshake timeout of 10 s
+    const drops: unknown[] = [];
+    c.on("disconnected", (d) => drops.push(d));
+    await c.connect();
+    expect(c.socketId).toBe("SID1");
+    expect(errors).toBe(1);
+    expect(drops).toEqual([{ code: 1006, willReconnect: true }]);
+    c.close();
+  });
+
+  it.each([
+    ["close()", "explicit"],
+    ["the handshake timeout", "exhausted"],
+    ["a refused key", "auth-failed"],
+  ])("leaves no error event unhandled when %s ends a dial", async (how, reason) => {
+    const h = new FakeWSHarness();
+    const c = makeClient(h, {
+      ...(how === "the handshake timeout" ? { handshakeTimeoutMs: 5, reconnect: false as const } : {}),
+      // Asked after two failed dials. The answer comes while the third is out.
+      fetch: async () => {
+        await until(() => h.sockets.length === 3, "third dial");
+        return { status: 401, text: async () => "invalid key\n" };
+      },
+    });
+    const closed: string[] = [];
+    c.on("closed", (ev) => closed.push(ev.reason));
+    const unhandled = vi.fn();
+    h.onDial = (ws, i) => {
+      if (how === "a refused key" && i < 2) return ws.serverClose(1006, "");
+      // As in the `ws` package, where closing a socket that is still connecting
+      // fires `error` a moment later. Node exits when nothing handles that.
+      ws.close = vi.fn(() => queueMicrotask(() => (ws.onerror ?? unhandled)()));
+      if (how === "close()") c.close();
+    };
+
+    expect(await outcomeOf(c)).toBeInstanceOf(ConnectionClosedError);
+    expect(closed).toEqual([reason]);
+    expect(h.current.close).toHaveBeenCalledOnce();
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
   it("uses exponential backoff with a cap and deterministic jitter", async () => {
     const h = new FakeWSHarness();
     // Never accept: every dial is closed immediately.
@@ -508,6 +580,351 @@ describe("reconnect", () => {
     await until(() => c.state === "closed", "closed state");
     expect(events).toEqual([false]);
     expect(h.sockets.length).toBe(1);
+  });
+});
+
+// On fake timers, so a dial happens only when a test moves the clock. While
+// every dial fails they come at 0, 1, 3, 7 and 15 ms, and then every 8 ms.
+describe("when the server refuses or revokes the key", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  type Answer = { status: number; body: string } | Error;
+
+  /** A fetch that gives these answers in turn, and then the last one for good. */
+  function answers(...script: Answer[]): { fetch: FetchLike; asked: string[] } {
+    const asked: string[] = [];
+    const fetch: FetchLike = async (url) => {
+      const answer = script[Math.min(asked.length, script.length - 1)]!;
+      asked.push(url);
+      if (answer instanceof Error) throw answer;
+      return { status: answer.status, text: async () => answer.body };
+    };
+    return { fetch, asked };
+  }
+
+  /** A fetch that answers when the test says so. */
+  function held({ heedsAbort = true } = {}) {
+    const calls: { signal: AbortSignal; answer: (status: number, body: string) => void }[] = [];
+    const fetch: FetchLike = (_url, { signal }) =>
+      new Promise((resolve, reject) => {
+        if (heedsAbort) signal.addEventListener("abort", () => reject(signal.reason));
+        calls.push({
+          signal,
+          answer: (status, body) => resolve({ status, text: async () => body }),
+        });
+      });
+    return { fetch, calls };
+  }
+
+  it.each([
+    ["with reconnect on", FAST],
+    ["with reconnect: false", false],
+  ] as const)("closes for good on 1008 key revoked, %s", async (_, reconnect) => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const c = makeClient(h, { reconnect });
+    await c.connect();
+    const sub = await c.subscribe("demo", () => {});
+    const seen = record(c);
+
+    h.sockets[0]!.serverClose(1008, "key revoked");
+    expect(seen).toEqual([
+      ["disconnected", { code: 1008, reason: "key revoked", willReconnect: false }],
+      ["closed", { reason: "key-revoked" }],
+    ]);
+    expect(c.state).toBe("closed");
+    expect(sub.active).toBe(false);
+    expect(vi.getTimerCount()).toBe(0); // nothing is left that could dial again
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("rejects connect() when the key is revoked before the connected frame", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => {
+      ws.serverOpen();
+      ws.serverClose(1008, "key revoked");
+    };
+    const c = makeClient(h);
+    const seen = record(c);
+    const err = await outcomeOf(c);
+    expect(err).toBeInstanceOf(ConnectionClosedError);
+    expect(err).toMatchObject({ closeCode: 1008, reason: "key revoked" });
+    expect(seen.at(-1)).toEqual(["closed", { reason: "key-revoked" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [1008, "slow consumer"],
+    [1001, "key revoked"], // the server never sends this pair
+  ])("still reconnects after %i %s", async (code, reason) => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const c = makeClient(h);
+    await c.connect();
+    h.sockets[0]!.serverClose(code, reason);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.socketId).toBe("SID1");
+    c.close();
+  });
+
+  it.each([
+    ["ws://localhost:8080", "http://localhost:8080/v1/connect?key=k1"],
+    ["wss://relay.example.com/ws", "https://relay.example.com/ws?key=k1"],
+  ])("asks %s why after two failed dials, and closes on 401 invalid key", async (url, asks) => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const { fetch, asked } = answers({ status: 401, body: "invalid key\n" });
+    const c = makeClient(h, { url, fetch });
+    const seen = record(c);
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(100);
+
+    const err = await outcome;
+    expect(err).toBeInstanceOf(ConnectionClosedError);
+    expect((err as Error).message).toContain("refused the API key");
+    expect(asked).toEqual([asks]);
+    expect(h.sockets).toHaveLength(2);
+    expect(seen.map(([name]) => name)).toEqual([
+      "disconnected",
+      "reconnecting",
+      "disconnected",
+      "reconnecting",
+      "closed",
+    ]);
+    expect(seen.at(-1)).toEqual(["closed", { reason: "auth-failed" }]);
+    expect(c.state).toBe("closed");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each<[string, Answer]>([
+    ["a 401 from something in front of the server", { status: 401, body: "Please log in" }],
+    ["503 key store unavailable", { status: 503, body: "key store unavailable\n" }],
+    ["426, so the key is fine", { status: 426, body: "expected Upgrade\n" }],
+    ["no answer", new TypeError("Failed to fetch")],
+  ])("keeps retrying after %s", async (_, answer) => {
+    const h = new FakeWSHarness();
+    // The dials at 0, 1, 3 and 7 ms fail, and the one at 15 ms works.
+    h.onDial = (ws, i) => (i < 4 ? ws.serverClose(1006, "") : autoAccept(ws, `SID${i}`));
+    const { fetch, asked } = answers(answer);
+    const c = makeClient(h, { fetch });
+    const hints: unknown[] = [];
+    c.on("reconnecting", (r) => hints.push(r.hint));
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(await outcome).toBeNull();
+    expect(asked).toHaveLength(3); // after the second, third and fourth failure
+    expect(hints).toEqual([undefined, undefined, undefined, undefined]);
+    c.close();
+  });
+
+  it.each([
+    [429, "too many connections from this IP\n", "ip-cap"],
+    [503, "draining\n", "draining"],
+  ])("puts a %i on the reconnecting events that follow, until it connects", async (status, body, hint) => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => (i < 4 ? ws.serverClose(1006, "") : autoAccept(ws, `SID${i}`));
+    const c = makeClient(h, { fetch: answers({ status, body }).fetch });
+    const hints: unknown[] = [];
+    c.on("reconnecting", (r) => hints.push(r.hint));
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(await outcome).toBeNull();
+    expect(hints).toEqual([undefined, undefined, hint, hint]);
+
+    // A later drop says nothing about why until the server is asked again.
+    h.current.serverClose(1006, "");
+    expect(hints).toHaveLength(5);
+    expect(hints[4]).toBeUndefined();
+    c.close();
+  });
+
+  it("keeps the hint while the server gives no answer and drops it when the reason changes", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const { fetch } = answers(
+      { status: 429, body: "too many connections from this IP\n" },
+      new TypeError("Failed to fetch"),
+      { status: 503, body: "key store unavailable\n" },
+    );
+    const c = makeClient(h, { fetch });
+    const hints: unknown[] = [];
+    c.on("reconnecting", (r) => hints.push(r.hint));
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(hints).toEqual([undefined, undefined, "ip-cap", "ip-cap", undefined]);
+    c.close();
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+  });
+
+  it("asks nothing after a single failed dial", async () => {
+    const h = new FakeWSHarness();
+    // Every other dial works: one failure before the first connection, and
+    // one more after that connection drops.
+    h.onDial = (ws, i) => (i % 2 === 0 ? ws.serverClose(1006, "") : autoAccept(ws, `SID${i}`));
+    const { fetch, asked } = answers({ status: 401, body: "invalid key\n" });
+    const c = makeClient(h, { fetch });
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await outcome).toBeNull();
+    h.current.serverClose(1006, "");
+    await vi.advanceTimersByTimeAsync(3);
+    expect(c.socketId).toBe("SID3");
+    expect(asked).toEqual([]);
+    c.close();
+  });
+
+  it("asks one question at a time and gives up on it after handshakeTimeoutMs", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const { fetch, calls } = held();
+    const c = makeClient(h, { fetch, handshakeTimeoutMs: 100 });
+    const outcome = outcomeOf(c);
+    // Asked at 1 ms, so it may take until 101 ms.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets.length).toBeGreaterThan(10); // the retries did not wait for it
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.signal.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(calls[0]!.signal.aborted).toBe(true);
+    expect(calls).toHaveLength(2);
+    c.close();
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+  });
+
+  it("ignores an answer that arrives after it connected", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => (i < 2 ? ws.serverClose(1006, "") : autoAccept(ws, `SID${i}`));
+    const { fetch, calls } = held({ heedsAbort: false });
+    const c = makeClient(h, { fetch });
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(3);
+    expect(await outcome).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.signal.aborted).toBe(true);
+
+    calls[0]!.answer(401, "invalid key\n");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(c.state).toBe("connected");
+    c.close();
+  });
+
+  it.each([
+    ["explicit", Number.POSITIVE_INFINITY],
+    ["exhausted", 2],
+  ])("ignores an answer that arrives after it closed (%s)", async (reason, maxAttempts) => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const { fetch, calls } = held({ heedsAbort: false });
+    const c = makeClient(h, { fetch, reconnect: { ...FAST, maxAttempts } });
+    const closed: string[] = [];
+    c.on("closed", (ev) => closed.push(ev.reason));
+    const outcome = outcomeOf(c);
+    // Three dials have failed, which is all that "exhausted" allows.
+    await vi.advanceTimersByTimeAsync(3);
+    c.close();
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    calls[0]!.answer(401, "invalid key\n");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(closed).toEqual([reason]);
+  });
+
+  it("asks with the global fetch by default, and never as a method of the client", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const receivers: unknown[] = [];
+    vi.stubGlobal("WebSocket", h.ctor);
+    vi.stubGlobal("fetch", function (this: unknown) {
+      receivers.push(this);
+      return Promise.resolve({ status: 401, text: async () => "invalid key\n" });
+    });
+    for (const extra of [{}, { webSocket: h.ctor, fetch: globalThis.fetch }]) {
+      const c = new WirefanClient({ url: "ws://localhost:8080", key: "k1", reconnect: FAST, ...extra });
+      const outcome = outcomeOf(c);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+      expect(c.state).toBe("closed");
+    }
+    // A browser throws "Illegal invocation" for any other receiver.
+    expect(receivers).toEqual([globalThis, undefined]);
+  });
+
+  it("asks nothing with an injected webSocket and no fetch option, with fetch: false, or once it has given up", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const fetch = vi.fn();
+    vi.stubGlobal("WebSocket", h.ctor);
+    vi.stubGlobal("fetch", fetch);
+    const cases = [
+      { webSocket: h.ctor },
+      { fetch: false as const },
+      { reconnect: { ...FAST, maxAttempts: 1 } }, // the second failure is the last
+    ];
+    for (const extra of cases) {
+      const c = new WirefanClient({
+        url: "ws://localhost:8080",
+        key: "k1",
+        reconnect: { ...FAST, maxAttempts: 5 },
+        ...extra,
+      });
+      const closed: string[] = [];
+      c.on("closed", (ev) => closed.push(ev.reason));
+      const outcome = outcomeOf(c);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+      expect(closed).toEqual(["exhausted"]);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  /** close() from a listener for one event, or for one new state. */
+  const closeOn: Record<string, (c: WirefanClient) => void> = {
+    "the connecting state": (c) => c.on("state", (s) => s.state === "connecting" && c.close()),
+    disconnected: (c) => c.on("disconnected", () => c.close()),
+    "the reconnecting state": (c) => c.on("state", (s) => s.state === "reconnecting" && c.close()),
+    reconnecting: (c) => c.on("reconnecting", () => c.close()),
+  };
+  it.each(Object.keys(closeOn))("stays closed when a listener calls close() on %s", async (when) => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const c = makeClient(h);
+    const seen = record(c); // first, so that it hears of each event before close() does
+    closeOn[when]!(c);
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+    expect(seen.filter(([name]) => name === "closed")).toEqual([["closed", { reason: "explicit" }]]);
+    expect(seen.at(-1)![0]).toBe("closed");
+    expect(c.state).toBe("closed");
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.sockets).toHaveLength(when === "the connecting state" ? 0 : 1);
+  });
+
+  it("asks nothing when a listener calls close() on the drop that would make it ask", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const { fetch, asked } = answers({ status: 401, body: "invalid key\n" });
+    const c = makeClient(h, { fetch });
+    const seen = record(c);
+    c.on("reconnecting", (r) => r.attempt === 2 && c.close());
+    const outcome = outcomeOf(c);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+    expect(h.sockets).toHaveLength(2);
+    expect(asked).toEqual([]);
+    expect(seen.filter(([name]) => name === "closed")).toEqual([["closed", { reason: "explicit" }]]);
   });
 });
 

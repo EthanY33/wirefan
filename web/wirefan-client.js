@@ -20,7 +20,7 @@ var __classPrivateFieldGet = (this && this.__classPrivateFieldGet) || function (
     if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError("Cannot read private member from an object whose class did not declare it");
     return kind === "m" ? f : kind === "a" ? f.call(receiver) : f ? f.value : state.get(receiver);
 };
-var _WirefanClient_instances, _WirefanClient_url, _WirefanClient_authorize, _WirefanClient_WS, _WirefanClient_reconnect, _WirefanClient_ackTimeoutMs, _WirefanClient_authorizeTimeoutMs, _WirefanClient_handshakeTimeoutMs, _WirefanClient_random, _WirefanClient_ws, _WirefanClient_state, _WirefanClient_socketId, _WirefanClient_closed, _WirefanClient_everConnected, _WirefanClient_attempt, _WirefanClient_reconnectTimer, _WirefanClient_handshakeTimer, _WirefanClient_epoch, _WirefanClient_channels, _WirefanClient_pending, _WirefanClient_listeners, _WirefanClient_connectWaiters, _WirefanClient_emit, _WirefanClient_setState, _WirefanClient_dial, _WirefanClient_clearHandshakeTimer, _WirefanClient_onMessage, _WirefanClient_onConnected, _WirefanClient_onEvent, _WirefanClient_onErrorFrame, _WirefanClient_pendingIndexFor, _WirefanClient_settleOp, _WirefanClient_sendRaw, _WirefanClient_failPending, _WirefanClient_rejectConnectWaiters, _WirefanClient_onDrop, _WirefanClient_backoffDelay, _WirefanClient_cancelRetry, _WirefanClient_resubscribeAll, _WirefanClient_resubscribe, _WirefanClient_scheduleResubscribe, _WirefanClient_ensureSubscribed, _WirefanClient_sendSubscribe, _WirefanClient_authorizeBounded, _WirefanClient_sendOp;
+var _WirefanClient_instances, _WirefanClient_url, _WirefanClient_authorize, _WirefanClient_WS, _WirefanClient_fetch, _WirefanClient_reconnect, _WirefanClient_ackTimeoutMs, _WirefanClient_authorizeTimeoutMs, _WirefanClient_handshakeTimeoutMs, _WirefanClient_random, _WirefanClient_ws, _WirefanClient_state, _WirefanClient_socketId, _WirefanClient_closed, _WirefanClient_everConnected, _WirefanClient_attempt, _WirefanClient_failedDials, _WirefanClient_question, _WirefanClient_hint, _WirefanClient_reconnectTimer, _WirefanClient_handshakeTimer, _WirefanClient_epoch, _WirefanClient_channels, _WirefanClient_pending, _WirefanClient_listeners, _WirefanClient_connectWaiters, _WirefanClient_emit, _WirefanClient_setState, _WirefanClient_end, _WirefanClient_dial, _WirefanClient_clearHandshakeTimer, _WirefanClient_onMessage, _WirefanClient_onConnected, _WirefanClient_onEvent, _WirefanClient_onErrorFrame, _WirefanClient_pendingIndexFor, _WirefanClient_settleOp, _WirefanClient_sendRaw, _WirefanClient_failPending, _WirefanClient_rejectConnectWaiters, _WirefanClient_onDrop, _WirefanClient_askWhy, _WirefanClient_dropQuestion, _WirefanClient_backoffDelay, _WirefanClient_cancelRetry, _WirefanClient_resubscribeAll, _WirefanClient_resubscribe, _WirefanClient_scheduleResubscribe, _WirefanClient_ensureSubscribed, _WirefanClient_sendSubscribe, _WirefanClient_authorizeBounded, _WirefanClient_sendOp;
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -65,7 +65,17 @@ export class ConfigurationError extends Error {
         this.name = "ConfigurationError";
     }
 }
+const WS_CONNECTING = 0;
 const WS_OPEN = 1;
+/**
+ * Stop listening to a socket. An error handler that does nothing stays on it:
+ * the `ws` package fires `error` when a socket is closed while it is still
+ * connecting, and Node exits when nothing handles that.
+ */
+function detach(ws) {
+    ws.onopen = ws.onmessage = ws.onclose = null;
+    ws.onerror = () => { };
+}
 /**
  * Error codes that answer a `subscribe` request on servers that predate the
  * error frame's `op` / `channel` fields. Those frames name no operation, so
@@ -114,6 +124,15 @@ const DEFAULT_RECONNECT = {
     jitter: 0.25,
     maxAttempts: Number.POSITIVE_INFINITY,
 };
+/**
+ * The reasons the server gives with close code 1008 that no retry can fix, and
+ * what `closed` reports for each (docs/PROTOCOL.md section 8). The code alone
+ * does not decide it: a slow consumer is closed with 1008 too and has to come
+ * back.
+ */
+const FINAL_CLOSE_REASONS = new Map([
+    ["key revoked", "key-revoked"],
+]);
 function needsToken(channel) {
     return channel.startsWith("private-") || channel.startsWith("presence-");
 }
@@ -151,6 +170,7 @@ export class WirefanClient {
         _WirefanClient_url.set(this, void 0);
         _WirefanClient_authorize.set(this, void 0);
         _WirefanClient_WS.set(this, void 0);
+        _WirefanClient_fetch.set(this, void 0);
         _WirefanClient_reconnect.set(this, void 0);
         _WirefanClient_ackTimeoutMs.set(this, void 0);
         _WirefanClient_authorizeTimeoutMs.set(this, void 0);
@@ -167,6 +187,12 @@ export class WirefanClient {
          */
         _WirefanClient_everConnected.set(this, false);
         _WirefanClient_attempt.set(this, 0);
+        /** Dials in a row that ended before their `connected` frame. */
+        _WirefanClient_failedDials.set(this, 0);
+        /** The request asking the server why dials fail, while one is out. */
+        _WirefanClient_question.set(this, null);
+        /** What the last answer said, until a dial gets through. */
+        _WirefanClient_hint.set(this, void 0);
         _WirefanClient_reconnectTimer.set(this, null);
         _WirefanClient_handshakeTimer.set(this, null);
         /**
@@ -191,6 +217,9 @@ export class WirefanClient {
             throw new ConfigurationError("no WebSocket implementation: pass options.webSocket (e.g. from the 'ws' package) on platforms without a global WebSocket");
         }
         __classPrivateFieldSet(this, _WirefanClient_WS, WS, "f");
+        // Browsers refuse to run the global one as a method of anything else.
+        __classPrivateFieldSet(this, _WirefanClient_fetch, options.fetch ??
+            (options.webSocket ? false : (url, init) => globalThis.fetch(url, init)), "f");
         __classPrivateFieldSet(this, _WirefanClient_reconnect, options.reconnect === false
             ? false
             : { ...DEFAULT_RECONNECT, ...(options.reconnect ?? {}) }, "f");
@@ -225,7 +254,8 @@ export class WirefanClient {
     /**
      * Open the connection. Resolves once the server's `connected` frame arrives.
      * With reconnect enabled the promise stays pending across failed attempts
-     * and rejects only when retries are exhausted or the client is closed.
+     * and rejects only when retries are exhausted, the server refuses or revokes
+     * the key, or the client is closed.
      */
     connect() {
         if (__classPrivateFieldGet(this, _WirefanClient_closed, "f")) {
@@ -250,33 +280,7 @@ export class WirefanClient {
     close() {
         if (__classPrivateFieldGet(this, _WirefanClient_closed, "f"))
             return;
-        __classPrivateFieldSet(this, _WirefanClient_closed, true, "f");
-        if (__classPrivateFieldGet(this, _WirefanClient_reconnectTimer, "f") !== null) {
-            clearTimeout(__classPrivateFieldGet(this, _WirefanClient_reconnectTimer, "f"));
-            __classPrivateFieldSet(this, _WirefanClient_reconnectTimer, null, "f");
-        }
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_clearHandshakeTimer).call(this);
-        const ws = __classPrivateFieldGet(this, _WirefanClient_ws, "f");
-        __classPrivateFieldSet(this, _WirefanClient_ws, null, "f");
-        if (ws) {
-            ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-            try {
-                ws.close(1000, "client-close");
-            }
-            catch {
-                // Closing an already-failed socket may throw; the socket is gone either way.
-            }
-        }
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_failPending).call(this, new ConnectionClosedError("client closed"));
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_rejectConnectWaiters).call(this, new ConnectionClosedError("client closed"));
-        __classPrivateFieldSet(this, _WirefanClient_socketId, null, "f");
-        for (const rec of __classPrivateFieldGet(this, _WirefanClient_channels, "f").values()) {
-            __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_cancelRetry).call(this, rec);
-            rec.holders.clear();
-        }
-        __classPrivateFieldGet(this, _WirefanClient_channels, "f").clear();
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_setState).call(this, "closed");
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "closed", { reason: "explicit" });
+        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_end).call(this, "explicit", new ConnectionClosedError("client closed"));
     }
     // ----- operations --------------------------------------------------------
     /**
@@ -401,7 +405,7 @@ export class WirefanClient {
         __classPrivateFieldGet(this, _WirefanClient_ws, "f").send(JSON.stringify({ type: "publish", channel, data }));
     }
 }
-_WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _WirefanClient_WS = new WeakMap(), _WirefanClient_reconnect = new WeakMap(), _WirefanClient_ackTimeoutMs = new WeakMap(), _WirefanClient_authorizeTimeoutMs = new WeakMap(), _WirefanClient_handshakeTimeoutMs = new WeakMap(), _WirefanClient_random = new WeakMap(), _WirefanClient_ws = new WeakMap(), _WirefanClient_state = new WeakMap(), _WirefanClient_socketId = new WeakMap(), _WirefanClient_closed = new WeakMap(), _WirefanClient_everConnected = new WeakMap(), _WirefanClient_attempt = new WeakMap(), _WirefanClient_reconnectTimer = new WeakMap(), _WirefanClient_handshakeTimer = new WeakMap(), _WirefanClient_epoch = new WeakMap(), _WirefanClient_channels = new WeakMap(), _WirefanClient_pending = new WeakMap(), _WirefanClient_listeners = new WeakMap(), _WirefanClient_connectWaiters = new WeakMap(), _WirefanClient_instances = new WeakSet(), _WirefanClient_emit = function _WirefanClient_emit(event, payload) {
+_WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _WirefanClient_WS = new WeakMap(), _WirefanClient_fetch = new WeakMap(), _WirefanClient_reconnect = new WeakMap(), _WirefanClient_ackTimeoutMs = new WeakMap(), _WirefanClient_authorizeTimeoutMs = new WeakMap(), _WirefanClient_handshakeTimeoutMs = new WeakMap(), _WirefanClient_random = new WeakMap(), _WirefanClient_ws = new WeakMap(), _WirefanClient_state = new WeakMap(), _WirefanClient_socketId = new WeakMap(), _WirefanClient_closed = new WeakMap(), _WirefanClient_everConnected = new WeakMap(), _WirefanClient_attempt = new WeakMap(), _WirefanClient_failedDials = new WeakMap(), _WirefanClient_question = new WeakMap(), _WirefanClient_hint = new WeakMap(), _WirefanClient_reconnectTimer = new WeakMap(), _WirefanClient_handshakeTimer = new WeakMap(), _WirefanClient_epoch = new WeakMap(), _WirefanClient_channels = new WeakMap(), _WirefanClient_pending = new WeakMap(), _WirefanClient_listeners = new WeakMap(), _WirefanClient_connectWaiters = new WeakMap(), _WirefanClient_instances = new WeakSet(), _WirefanClient_emit = function _WirefanClient_emit(event, payload) {
     const set = __classPrivateFieldGet(this, _WirefanClient_listeners, "f").get(event);
     if (!set)
         return;
@@ -419,7 +423,38 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
     const previous = __classPrivateFieldGet(this, _WirefanClient_state, "f");
     __classPrivateFieldSet(this, _WirefanClient_state, next, "f");
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "state", { state: next, previous });
+}, _WirefanClient_end = function _WirefanClient_end(reason, err) {
+    __classPrivateFieldSet(this, _WirefanClient_closed, true, "f");
+    if (__classPrivateFieldGet(this, _WirefanClient_reconnectTimer, "f") !== null) {
+        clearTimeout(__classPrivateFieldGet(this, _WirefanClient_reconnectTimer, "f"));
+        __classPrivateFieldSet(this, _WirefanClient_reconnectTimer, null, "f");
+    }
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_clearHandshakeTimer).call(this);
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_dropQuestion).call(this);
+    const ws = __classPrivateFieldGet(this, _WirefanClient_ws, "f");
+    __classPrivateFieldSet(this, _WirefanClient_ws, null, "f");
+    if (ws) {
+        detach(ws);
+        try {
+            ws.close(1000, "client-close");
+        }
+        catch {
+            // Closing an already-failed socket may throw; the socket is gone either way.
+        }
+    }
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_failPending).call(this, err);
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_rejectConnectWaiters).call(this, err);
+    __classPrivateFieldSet(this, _WirefanClient_socketId, null, "f");
+    for (const rec of __classPrivateFieldGet(this, _WirefanClient_channels, "f").values()) {
+        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_cancelRetry).call(this, rec);
+        rec.holders.clear();
+    }
+    __classPrivateFieldGet(this, _WirefanClient_channels, "f").clear();
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_setState).call(this, "closed");
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "closed", { reason });
 }, _WirefanClient_dial = function _WirefanClient_dial() {
+    if (__classPrivateFieldGet(this, _WirefanClient_closed, "f"))
+        return; // by a listener for the "connecting" state
     let ws;
     try {
         ws = new (__classPrivateFieldGet(this, _WirefanClient_WS, "f"))(__classPrivateFieldGet(this, _WirefanClient_url, "f"));
@@ -436,18 +471,11 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
         __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_onDrop).call(this, ev.code, ev.reason);
     };
     ws.onerror = () => {
-        // Some implementations fire error without close on dial failure.
-        // The close handler is the single drop path; force it if needed.
-        if (__classPrivateFieldGet(this, _WirefanClient_ws, "f") !== ws)
-            return;
-        if (ws.readyState !== WS_OPEN) {
-            try {
-                ws.close();
-            }
-            catch {
-                // Already closed.
-            }
-        }
+        // In a browser the socket is closed by now and `close` comes next.
+        // Node 22 reports a failed dial with this event alone: the socket stays
+        // in CONNECTING, and calling close() on it only fires this again.
+        if (__classPrivateFieldGet(this, _WirefanClient_ws, "f") === ws && ws.readyState === WS_CONNECTING)
+            __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_onDrop).call(this, 1006);
     };
     // The connection is not usable until the `connected` frame (§3.3);
     // onopen is intentionally not treated as "ready".
@@ -461,7 +489,7 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
             return;
         // Detach handlers first so ws.close() cannot re-enter #onDrop; then
         // route through #onDrop once so backoff/maxAttempts work unchanged.
-        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+        detach(ws);
         try {
             ws.close(4000, "handshake-timeout");
         }
@@ -512,6 +540,9 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
     const reconnected = __classPrivateFieldGet(this, _WirefanClient_everConnected, "f");
     __classPrivateFieldSet(this, _WirefanClient_everConnected, true, "f");
     __classPrivateFieldSet(this, _WirefanClient_attempt, 0, "f");
+    __classPrivateFieldSet(this, _WirefanClient_failedDials, 0, "f");
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_dropQuestion).call(this);
+    __classPrivateFieldSet(this, _WirefanClient_hint, undefined, "f");
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_setState).call(this, "connected");
     if (frame.version !== "v1") {
         __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "error", new Error(`server speaks protocol "${frame.version}", client expects "v1"`));
@@ -647,7 +678,7 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
     const ws = __classPrivateFieldGet(this, _WirefanClient_ws, "f");
     __classPrivateFieldSet(this, _WirefanClient_ws, null, "f");
     if (ws)
-        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+        detach(ws);
     __classPrivateFieldSet(this, _WirefanClient_socketId, null, "f");
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_failPending).call(this, new ConnectionClosedError("connection dropped", code, reason));
     // Reset per-connection subscription state. Clearing `inflight` matters:
@@ -661,28 +692,96 @@ _WirefanClient_url = new WeakMap(), _WirefanClient_authorize = new WeakMap(), _W
         rec.inflight = null;
         __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_cancelRetry).call(this, rec);
     }
-    const canRetry = __classPrivateFieldGet(this, _WirefanClient_reconnect, "f") !== false && __classPrivateFieldGet(this, _WirefanClient_attempt, "f") + 1 <= __classPrivateFieldGet(this, _WirefanClient_reconnect, "f").maxAttempts;
+    // A dial that failed, not a live connection that dropped.
+    if (__classPrivateFieldGet(this, _WirefanClient_state, "f") !== "connected")
+        __classPrivateFieldSet(this, _WirefanClient_failedDials, __classPrivateFieldGet(this, _WirefanClient_failedDials, "f") + 1, "f");
+    const final = code === 1008 ? FINAL_CLOSE_REASONS.get(reason ?? "") : undefined;
+    const canRetry = final === undefined &&
+        __classPrivateFieldGet(this, _WirefanClient_reconnect, "f") !== false &&
+        __classPrivateFieldGet(this, _WirefanClient_attempt, "f") + 1 <= __classPrivateFieldGet(this, _WirefanClient_reconnect, "f").maxAttempts;
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "disconnected", { willReconnect: canRetry, ...(code !== undefined ? { code } : {}), ...(reason ? { reason } : {}) });
+    if (__classPrivateFieldGet(this, _WirefanClient_closed, "f"))
+        return; // a listener called close(), here and below
     if (!canRetry) {
-        __classPrivateFieldSet(this, _WirefanClient_closed, true, "f");
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_rejectConnectWaiters).call(this, new ConnectionClosedError("reconnect attempts exhausted", code, reason));
-        for (const rec of __classPrivateFieldGet(this, _WirefanClient_channels, "f").values())
-            rec.holders.clear();
-        __classPrivateFieldGet(this, _WirefanClient_channels, "f").clear();
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_setState).call(this, "closed");
-        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "closed", { reason: "exhausted" });
+        const why = final
+            ? `the server no longer accepts the API key: ${reason}`
+            : "reconnect attempts exhausted";
+        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_end).call(this, final ?? "exhausted", new ConnectionClosedError(why, code, reason));
         return;
     }
     __classPrivateFieldSet(this, _WirefanClient_attempt, __classPrivateFieldGet(this, _WirefanClient_attempt, "f") + 1, "f");
     const delayMs = __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_backoffDelay).call(this, __classPrivateFieldGet(this, _WirefanClient_attempt, "f"));
     __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_setState).call(this, "reconnecting");
-    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "reconnecting", { attempt: __classPrivateFieldGet(this, _WirefanClient_attempt, "f"), delayMs });
+    if (__classPrivateFieldGet(this, _WirefanClient_closed, "f"))
+        return;
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_emit).call(this, "reconnecting", {
+        attempt: __classPrivateFieldGet(this, _WirefanClient_attempt, "f"),
+        delayMs,
+        ...(__classPrivateFieldGet(this, _WirefanClient_hint, "f") ? { hint: __classPrivateFieldGet(this, _WirefanClient_hint, "f") } : {}),
+    });
+    if (__classPrivateFieldGet(this, _WirefanClient_closed, "f"))
+        return;
     __classPrivateFieldSet(this, _WirefanClient_reconnectTimer, setTimeout(() => {
         __classPrivateFieldSet(this, _WirefanClient_reconnectTimer, null, "f");
-        if (__classPrivateFieldGet(this, _WirefanClient_closed, "f"))
-            return;
         __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_dial).call(this);
     }, delayMs), "f");
+    if (__classPrivateFieldGet(this, _WirefanClient_failedDials, "f") >= 2)
+        void __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_askWhy).call(this);
+}, _WirefanClient_askWhy = 
+/**
+ * Ask the server why dials keep failing. It gives a plain GET for the
+ * connect URL the answer it gave the upgrade (docs/PROTOCOL.md §3.2), and a
+ * GET's answer can be read. There is one request at a time, and the retries
+ * go on without waiting for it.
+ */
+async function _WirefanClient_askWhy() {
+    const fetch = __classPrivateFieldGet(this, _WirefanClient_fetch, "f"); // called on its own, see the constructor
+    if (!fetch || __classPrivateFieldGet(this, _WirefanClient_question, "f"))
+        return;
+    const abort = new AbortController();
+    const question = {
+        abort,
+        timer: setTimeout(() => __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_dropQuestion).call(this), __classPrivateFieldGet(this, _WirefanClient_handshakeTimeoutMs, "f")),
+    };
+    __classPrivateFieldSet(this, _WirefanClient_question, question, "f");
+    let status = 0;
+    let body = "";
+    try {
+        const res = await fetch(__classPrivateFieldGet(this, _WirefanClient_url, "f").replace(/^ws/, "http"), {
+            signal: abort.signal,
+            cache: "no-store",
+        });
+        body = (await res.text()).trim();
+        status = res.status;
+    }
+    catch {
+        // No answer. That says nothing about the key.
+    }
+    // Dropped: the client connected or closed meanwhile, or time ran out.
+    if (__classPrivateFieldGet(this, _WirefanClient_question, "f") !== question)
+        return;
+    __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_dropQuestion).call(this);
+    if (status === 0)
+        return; // and the last hint still stands
+    // The body has to match, because a login proxy in front of the server
+    // answers 401 as well, and that one can pass.
+    if (status === 401 && body === "invalid key") {
+        __classPrivateFieldGet(this, _WirefanClient_instances, "m", _WirefanClient_end).call(this, "auth-failed", new ConnectionClosedError("the server refused the API key: it is unknown or revoked"));
+        return;
+    }
+    if (status === 429)
+        __classPrivateFieldSet(this, _WirefanClient_hint, "ip-cap", "f");
+    else if (status === 503 && body === "draining")
+        __classPrivateFieldSet(this, _WirefanClient_hint, "draining", "f");
+    else
+        __classPrivateFieldSet(this, _WirefanClient_hint, undefined, "f");
+}, _WirefanClient_dropQuestion = function _WirefanClient_dropQuestion() {
+    const question = __classPrivateFieldGet(this, _WirefanClient_question, "f");
+    if (!question)
+        return;
+    __classPrivateFieldSet(this, _WirefanClient_question, null, "f");
+    clearTimeout(question.timer);
+    question.abort.abort();
 }, _WirefanClient_backoffDelay = function _WirefanClient_backoffDelay(attempt) {
     const r = __classPrivateFieldGet(this, _WirefanClient_reconnect, "f") === false ? DEFAULT_RECONNECT : __classPrivateFieldGet(this, _WirefanClient_reconnect, "f");
     const base = Math.min(r.maxDelayMs, r.initialDelayMs * Math.pow(r.multiplier, attempt - 1));

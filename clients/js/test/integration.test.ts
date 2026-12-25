@@ -4,7 +4,7 @@
 //   go build -o wirefan.exe ./cmd/wirefan     (repo root; drop .exe elsewhere)
 // or point WIREFAN_BIN at a binary.
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WirefanClient, WirefanError } from "../src/index.js";
 import { TestServer, binary } from "./server.js";
 
@@ -141,6 +141,48 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
       client.close();
     }
   }, 20_000);
+
+  it("stops for good when its key is revoked, and is refused with that key from then on", async () => {
+    const { id } = await server.createKey("revoked");
+    let dials = 0;
+    const PlatformWebSocket = globalThis.WebSocket;
+    vi.stubGlobal(
+      "WebSocket",
+      class extends PlatformWebSocket {
+        constructor(url: string) {
+          super(url);
+          dials += 1;
+        }
+      },
+    );
+    const options = {
+      url: baseUrl,
+      key: id,
+      reconnect: { initialDelayMs: 10, maxDelayMs: 10, jitter: 0 },
+    };
+    const live = new WirefanClient(options);
+    const late = new WirefanClient(options);
+    try {
+      await live.connect();
+      const closed = new Promise<string>((resolveEv) => {
+        live.on("closed", ({ reason }) => resolveEv(reason));
+      });
+      await server.revokeKey(id);
+      expect(await closed).toBe("key-revoked");
+      await new Promise((r) => setTimeout(r, 200)); // twenty times the retry delay
+      expect(dials).toBe(1);
+
+      // The platform's own WebSocket and fetch, as an app would have them.
+      const reasons: string[] = [];
+      late.on("closed", ({ reason }) => reasons.push(reason));
+      await expect(late.connect()).rejects.toThrow("refused the API key");
+      expect(reasons).toEqual(["auth-failed"]);
+    } finally {
+      live.close();
+      late.close();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 // Always-on canary so a run without the binary still reports why it skipped.

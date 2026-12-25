@@ -148,6 +148,24 @@ exactly what that covers.
   (default: the value of `ackTimeoutMs`). If it does not settle in time the
   attempt fails with the new `AuthorizeTimeoutError`, which a resubscribe
   reports and retries.
+- JavaScript client: it now stops for good when the server revokes or refuses
+  its API key. Before, it redialed forever and a pending `connect()` never
+  settled. The `closed` event has two new reasons for this: `key-revoked`,
+  when the key is revoked while the client is connected, and `auth-failed`,
+  when the server answers `401` `invalid key`. A TypeScript `switch` that has
+  to cover every `closed` reason needs both.
+- JavaScript client: from the second failed dial in a row on, it also sends a
+  plain `GET` to the connect URL to learn why it is refused, and
+  `reconnecting` events carry a `hint` when the reason is the per-IP
+  connection cap (`ip-cap`) or a server that is shutting down (`draining`).
+  The new option `fetch` takes the function to send it with, or `false` to
+  send none. With an injected `webSocket` nothing is sent unless `fetch` is
+  given. If your page has a Content-Security-Policy, allow the `https://`
+  form of the server's address in `connect-src` too, next to the `wss://`
+  one.
+- The `401`, `429` and `503` refusals of `/v1/connect` now carry
+  `Access-Control-Allow-Origin: *`, so that a page on another origin can read
+  the reason too. They hold no secret, and no other reply has the header.
 
 ### Fixed
 
@@ -183,6 +201,13 @@ exactly what that covers.
 - JavaScript client: after a reconnect, one `authorize()` call that never
   settled kept every later channel from resubscribing, with no error and no
   retry. Channels are now restored side by side.
+- JavaScript client with the `ws` package as `webSocket`: calling `close()`
+  while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
+  ended the whole Node process with an unhandled `error` event. The client
+  now handles that event.
+- JavaScript client on Node 22: a dial that fails is noticed right away.
+  Node 22 reports it with an `error` event and no `close`, so the client used
+  to wait out `handshakeTimeoutMs` (10 s) before each retry.
 - `deploy/deploy.sh` no longer leaves wirefan stopped, or with a truncated
   binary, when saving the previous binary or installing the new one fails
   (for example on a full disk). The binary is installed through a temporary
@@ -204,6 +229,8 @@ exactly what that covers.
   as higher latency. The `SUMMARY` line ends with the number of `samples`. A
   `--rate` of 0 or less is refused with a message instead of a panic. No
   published benchmark number was affected.
+- The demo page says so when its key is revoked while it is open. It used to
+  retry eight times and then report that it could not reach the server.
 
 ## [1.0.2] - 2026-11-16
 

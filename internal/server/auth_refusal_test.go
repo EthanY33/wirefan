@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -191,6 +192,78 @@ func TestUpgradeEnforcesAllowedOrigins(t *testing.T) {
 	}
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("allowed origin: want 101, got %d", res.StatusCode)
+	}
+}
+
+// TestUpgradeRefusalsAreReadableFromAnyOrigin: a page cannot see why its
+// WebSocket was refused, so the JS client sends the request again as a plain
+// GET. A browser shows a page on another origin the reply only with this
+// header, so every 401, 429 and 503 has it, and nothing else does.
+func TestUpgradeRefusalsAreReadableFromAnyOrigin(t *testing.T) {
+	const header = "Access-Control-Allow-Origin"
+	captureLogs(t)
+	s := store.NewMemory()
+	secret, _ := auth.GenerateSecret()
+	k, _ := s.CreateKey(context.Background(), "t", auth.HashSecret(secret))
+	ready := NewUpgradeHandler(newUpgradeDeps(t, s, []string{"app.example"}, hub.New()))
+	full := NewUpgradeHandler(newUpgradeDeps(t, s, nil, hub.New()))
+	full.ipCap = 0
+	draining := NewUpgradeHandler(UpgradeDeps{Draining: func() bool { return true }})
+	unreadable := NewUpgradeHandler(UpgradeDeps{
+		Store: failingLookupStore{s, errors.New("disk I/O error")},
+	})
+	handshake := http.Header{
+		"Connection":            {"Upgrade"},
+		"Upgrade":               {"websocket"},
+		"Sec-Websocket-Version": {"13"},
+		"Sec-Websocket-Key":     {"dGhlIHNhbXBsZSBub25jZQ=="},
+		"Origin":                {"https://evil.example"},
+	}
+
+	cases := []struct {
+		name   string
+		h      *UpgradeHandler
+		key    string
+		hdr    http.Header
+		status int
+		body   string // not checked when empty: the library's own wording
+		want   string
+	}{
+		{"missing key", ready, "", nil, http.StatusUnauthorized, "missing key", "*"},
+		{"unknown key", ready, "nope", nil, http.StatusUnauthorized, "invalid key", "*"},
+		{"per-IP cap", full, k.ID, nil, http.StatusTooManyRequests, "too many connections from this IP", "*"},
+		{"draining", draining, k.ID, nil, http.StatusServiceUnavailable, "draining", "*"},
+		{"unreadable key store", unreadable, k.ID, nil, http.StatusServiceUnavailable, "key store unavailable", "*"},
+		{"good key, not an upgrade", ready, k.ID, nil, http.StatusUpgradeRequired, "", ""},
+		{"refused origin", ready, k.ID, handshake, http.StatusForbidden, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/v1/connect?key="+tc.key, nil)
+			if tc.hdr != nil {
+				req.Header = tc.hdr
+			}
+			rec := httptest.NewRecorder()
+			tc.h.ServeHTTP(rec, req)
+			body := strings.TrimSpace(rec.Body.String())
+			if rec.Code != tc.status || (tc.body != "" && body != tc.body) {
+				t.Fatalf("got %d %q, want %d %q", rec.Code, body, tc.status, tc.body)
+			}
+			if got := rec.Header().Get(header); got != tc.want {
+				t.Errorf("%s = %q, want %q", header, got, tc.want)
+			}
+		})
+	}
+
+	srv := httptest.NewServer(ready)
+	defer srv.Close()
+	c, res, err := websocket.Dial(context.Background(), strings.Replace(srv.URL, "http", "ws", 1)+"/v1/connect?key="+k.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.CloseNow() }()
+	if got := res.Header.Get(header); got != "" {
+		t.Errorf("accepted upgrade: %s = %q, want none", header, got)
 	}
 }
 
