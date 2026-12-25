@@ -309,6 +309,12 @@ exactly what that covers.
   (for example on a full disk). The binary is installed through a temporary
   file and a rename, and each failing step restarts the service on the
   unchanged binary where possible and exits with a `FATAL` message.
+- `provision.sh` and `deploy.sh` start on the server when `deploy/` was copied
+  from a checkout on Windows. Git for Windows gave these files Windows line
+  endings by default, and both then ended with
+  `env: 'bash\r': No such file or directory`. A checkout that you already have
+  keeps them, so commit any changes of your own in `deploy/`, and then run
+  `git rm -r deploy` and `git checkout HEAD -- deploy` once.
 - The early-reopen command documented in `deploy/demo/egress-guard` now
   works: it creates a marker that makes the guard ignore the cap for the
   rest of the month, where before the guard stopped the services again at
