@@ -1563,6 +1563,20 @@ describe("resubscribe failures", () => {
     },
   );
 
+  it("lets a subscribe() made between the two answers wait for the second one", async () => {
+    const { c, ws, unsub, second } = await retakenChannel();
+    ws.serverSend({ type: "subscribed", channel: "demo" });
+    // The server undoes that one next, so it does not hold the channel for
+    // this call either.
+    const third = c.subscribe("demo").catch((e: unknown) => e);
+    ws.serverSend({ type: "unsubscribed", channel: "demo" });
+    ws.serverSend({ type: "error", code: "RATE_LIMITED", message: "no", op: "subscribe", channel: "demo" });
+    await unsub;
+    expect(await second).toMatchObject({ name: "WirefanError", code: "RATE_LIMITED" });
+    expect(await third).toMatchObject({ name: "WirefanError", code: "RATE_LIMITED" });
+    c.close();
+  });
+
   it("does not take the refusal of a resubscribe for the answer to a later subscribe() either", async () => {
     const { c, ws, got, unsub, second } = await retakenChannel();
     // The channel was full, and then somebody left it.
