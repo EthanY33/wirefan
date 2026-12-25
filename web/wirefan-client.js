@@ -331,7 +331,8 @@ export class WirefanClient {
         if (__classPrivateFieldGet(this, _WirefanClient_closed, "f")) {
             return Promise.reject(new ConnectionClosedError("client is closed; create a new WirefanClient"));
         }
-        if (__classPrivateFieldGet(this, _WirefanClient_state, "f") === "connected")
+        // Not #state, which is still "connected" while `disconnected` listeners run.
+        if (__classPrivateFieldGet(this, _WirefanClient_socketId, "f") !== null)
             return Promise.resolve();
         const p = new Promise((resolve, reject) => {
             __classPrivateFieldGet(this, _WirefanClient_connectWaiters, "f").push({ resolve, reject });
