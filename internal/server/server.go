@@ -34,8 +34,9 @@ type Config struct {
 }
 
 // Deps bundles the long-lived dependencies a Server stitches together. All
-// fields are required except KeyIPLimit: nil means one client address may use
-// up the whole budget of an API key (see conn.Deps).
+// fields are required except KeyIPLimit, where nil means one client address may
+// use up the whole budget of an API key (see conn.Deps), and Limits, where a
+// field that is 0 means its default.
 type Deps struct {
 	Store         store.Store
 	AdminToken    string
@@ -46,6 +47,7 @@ type Deps struct {
 	KeyIPLimit    *ratelimit.Limiter
 	Policy        conn.Policy
 	Hub           *hub.Hub
+	Limits        conn.Limits
 }
 
 type Server struct {
@@ -114,6 +116,7 @@ func New(cfg Config, deps Deps) *Server {
 		KeyIPLimit:     deps.KeyIPLimit,
 		Policy:         deps.Policy,
 		Hub:            deps.Hub,
+		Limits:         deps.Limits,
 		Draining:       s.health.Draining,
 	}))
 	s.mux.Handle("/", http.FileServerFS(web.Files))

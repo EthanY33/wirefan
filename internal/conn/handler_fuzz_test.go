@@ -118,7 +118,7 @@ func FuzzHandle(f *testing.F) {
 			policy:        PolicyDisconnect{},
 			closeReq:      make(chan struct{}, 1),
 			subs:          map[string]*registry.Channel{},
-			maxChannels:   defaultMaxChannelsPerConn,
+			limits:        Limits{}.WithDefaults(),
 		}
 		c.handle(context.Background(), []byte(subscribe("fuzz")))
 		if ack := nextFrame(c); !bytes.Contains(ack, []byte(`"subscribed"`)) {

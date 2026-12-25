@@ -70,12 +70,13 @@ with the fix. From then on `go test` runs it too.
   its own order. Per-channel total ordering is not a guarantee, and adding a
   broadcast-wide lock to get it would serialize every publish to a channel
   behind the previous one's send loop.
-- **Connection tunables live in one place.** Send-buffer size, channel and
-  subscriber caps and per-connection rate limits are constants in
-  `internal/conn/conn.go`; the write deadline `writeDeadline` and the
-  keepalive timers `pingInterval` and `pongWait` are package variables there
-  so tests can shorten them. There is no read deadline. Change them there,
-  not at call sites.
+- **Connection tunables live in one place.** The limits an operator can set
+  with a flag are `conn.Limits` in `internal/conn/conn.go`, next to their
+  defaults. The bounds of the send buffer and the rate for subscribes and
+  unsubscribes are constants there; the write deadline `writeDeadline` and
+  the keepalive timers `pingInterval` and `pongWait` are package variables
+  there so tests can shorten them. There is no read deadline. Change them
+  there, not at call sites.
 - **Docs follow behavior.** A change to frames, error codes or close codes
   updates [`docs/PROTOCOL.md`](docs/PROTOCOL.md). A new package updates the
   repo map in [`ARCHITECTURE.md`](ARCHITECTURE.md). A performance claim links

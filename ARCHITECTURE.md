@@ -115,10 +115,10 @@ numbers do not).
    context and calls `parseFlags` (`--version` prints and exits).
 2. `cmd/wirefan/main.go: run`: opens the store, resolves the admin token,
    generates the per-boot token-signing secret, picks the registry and
-   fanout, builds the per-key rate limiter (and, if `WIREFAN_KEY_IP_RATE`
-   is set, the one per client address on a key: `parseKeyIPLimit`), the
-   `hub.Hub` and the server (with `conn.PolicyDisconnect{}` as the
-   backpressure policy). It starts
+   fanout, builds the per-key rate limiter from `--key-rate` and
+   `--key-burst` (and, if `WIREFAN_KEY_IP_RATE` is set, the one per client
+   address on a key: `parseKeyIPLimit`), the `hub.Hub` and the server
+   (with `conn.PolicyDisconnect{}` as the backpressure policy). It starts
    `hub.PublishStatsLoop` (a `_wirefan-stats` event every 5 s, sent with
    `hub.Broadcast` directly, not through the fanout) and
    `registry.SweepLoop` (removes channels with no subscribers once a
@@ -146,20 +146,22 @@ numbers do not).
    mints a ULID `socket_id`, and hands off to `conn.Run`, along with the
    client address the cap counted by.
 6. `internal/conn/conn.go: Run`: builds the `Conn` with its per-conn rate
-   limiters and registers it with the Hub (`Hub.Add` refuses a conn whose
-   key `Hub.CloseKey` already closed, and Run sends it that close). It
-   queues the `connected` hello frame, then spawns `writePump` and
-   `readPump` (`internal/conn/pumps.go`). When a pump returns, or a
-   slow-consumer close fires (step 11), Run stops both pumps, closes the
-   socket, unsubscribes the conn from every channel and counts why it
-   ended (`closeReason`).
+   limiters and a send queue sized by its `Limits`, and registers it with
+   the Hub (`Hub.Add` refuses a conn whose key `Hub.CloseKey` already
+   closed, and Run sends it that close). It queues the `connected` hello
+   frame, then spawns `writePump` and `readPump`
+   (`internal/conn/pumps.go`). When a pump returns, or a slow-consumer
+   close fires (step 11), Run stops both pumps, closes the socket,
+   unsubscribes the conn from every channel and counts why it ended
+   (`closeReason`).
 
 **Subscribe / publish.**
 
 7. `internal/conn/pumps.go`: `readPump` reads each message on the run
-   context (64 KiB limit, no per-read deadline) and calls `c.handle`.
-   `writePump` writes queued frames and pings every `pingInterval`
-   (30 s); a pong not back within `pongWait` (10 s) ends the conn.
+   context (at most `--max-frame-bytes`, no per-read deadline) and calls
+   `c.handle`. `writePump` writes queued frames and pings every
+   `pingInterval` (30 s); a pong not back within `pongWait` (10 s) ends
+   the conn.
 8. `internal/conn/handler.go: handle`: decodes the frame, checks the
    channel of a subscribe, unsubscribe or publish with
    `ValidateChannelName`, and dispatches on `type`:
@@ -172,9 +174,10 @@ numbers do not).
      `private-*` and `presence-*` channels (`ChannelRequiresAuth`) need a
      socket-bound HMAC token, verified by `auth.VerifyTokenAgainst`
      (jti replay cache). Caps channels per conn at
-     `defaultMaxChannelsPerConn` (`internal/conn/conn.go`). Calls
-     `registry.GetOrCreate` then `hub.Subscribe`, retrying if the sweep
-     deleted the channel in between.
+     `Limits.MaxChannelsPerConn` (`internal/conn/conn.go`). Calls
+     `registry.GetOrCreate` then `hub.Subscribe`, which applies the cap on
+     subscribers per channel, retrying if the sweep deleted the channel in
+     between.
    - `publish` → `handlePublish`. Rejects reserved `_*` channels,
      requires prior subscription, charges the per-conn publish bucket,
      then the shared ones (`allowKey`), encodes the event with `marshalFrame`
@@ -271,14 +274,15 @@ only counters end in `_total`.
 | Add a new client→server message     | `internal/conn/handler.go` (extend `incoming` + `handle`) |
 | Add a new HTTP route                | `internal/server/rest.go` (`RegisterPublic` / `RegisterAdmin`), or `server.go: New` for top-level |
 | Tune backpressure / write a Policy  | `internal/conn/policy.go`; the active policy is set in `cmd/wirefan/main.go: run` (no flag) |
-| Tune the per-key rate limit         | `ratelimit.New(100, 200, time.Hour)` in `cmd/wirefan/main.go: run` |
+| Tune the per-key rate limit         | `--key-rate`, `--key-burst` (`cmd/wirefan/main.go: parseFlags`; the limiter is built in `run`) |
 | Limit one client address on a key   | `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST` env (`cmd/wirefan/main.go: parseKeyIPLimit`; charged in `internal/conn/handler.go: allowKey`) |
-| Tune the per-conn rate limits       | `internal/conn/conn.go` constants (`defaultConnPublishRate`, `defaultConnControlRate`, ...) |
+| Tune the per-conn rate limits       | `--conn-publish-rate`, `--conn-publish-burst`; for subscribes and unsubscribes `defaultConnControlRate` and `Limits.controlBurst` in `internal/conn/conn.go` |
 | Change keepalive timing             | `internal/conn/conn.go`: `pingInterval`, `pongWait` (package vars; there is no read deadline) |
 | Add a Prometheus metric             | `internal/metrics/prom.go` (declare the collector and add it to `realRegister`, with every label value it can have) |
 | Modify the wire format              | `internal/conn/handler.go` **and update `docs/PROTOCOL.md`**; check `docs/COMPATIBILITY.md` first |
 | Encode a new outbound frame         | `internal/conn/handler.go: marshalFrame` (no HTML escaping)  |
-| Tweak resource limits (channels/subs)| `internal/conn/conn.go` constants; channel-name cap `maxChannelNameLen` in `handler.go`; 64 KiB message cap in `pumps.go: readPump` |
+| Tweak resource limits (channels/subs)| `--max-channels-per-conn`, `--max-subscribers-per-channel`, `--max-frame-bytes`; channel-name cap `maxChannelNameLen` in `handler.go` |
+| Add a limit an operator can set     | `internal/conn/conn.go: Limits`, `WithDefaults`; `limitFlags` in `cmd/wirefan/main.go: parseFlags`; the tables in `docs/PROTOCOL.md` §9 and `docs/DEPLOY.md` ("Tuning limits") and the list in `docs/COMPATIBILITY.md` |
 | Change the IP phantom-conn cap      | `WIREFAN_IP_CAP` env (`internal/server/upgrade.go: defaultIPCap`, `ipCapKey`) |
 | Swap fanout strategy                | `--fanout=per-conn\|sharded` (`cmd/wirefan/main.go: newFanout`) |
 | Swap registry impl                  | `--registry=sync-map\|sharded` (`cmd/wirefan/main.go: newRegistry`) |
@@ -327,6 +331,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   limits, error-frame `op`/`channel`, payloads not inflated by escaping.
 - `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
   messages into `handle` and the rules for every frame that comes out.
+- `internal/conn/limits_test.go`: a client running into each limit an
+  operator can set, and the send queue holding the largest burst they allow.
 - `internal/conn/metrics_test.go`: each refusal by a rate limit counted
   once, under the limit that refused it, and each ended conn once, under
   the reason that ended it. One case waits out a 5 s limit inside
@@ -355,8 +361,8 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/auth/token_fuzz_test.go`: tokens with one byte changed, one
   token used 64 times at once, `FuzzVerifyToken`.
 - `cmd/wirefan/main_test.go`: flag parsing, `--version`, boot and clean
-  exit, SQLite keys surviving a restart, the per-address limit from the
-  environment.
+  exit, SQLite keys surviving a restart, the limit flags and the per-address
+  limit from the environment on a live connection.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process
   against a real upgrade handler and checks its exit codes 0, 2, 3, 5, 6
   and 7 and its `SUMMARY` line. Also checks that a blocked publisher catches

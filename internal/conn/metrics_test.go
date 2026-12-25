@@ -83,7 +83,7 @@ func TestRateLimitedCounted(t *testing.T) {
 			controlRate: rate.NewLimiter(0, conn),
 			policy:      PolicyDisconnect{},
 			subs:        map[string]*registry.Channel{"public-x": reg.GetOrCreate("public-x")},
-			maxChannels: defaultMaxChannelsPerConn,
+			limits:      Limits{}.WithDefaults(),
 		}
 	}
 	request := func(c *Conn, typ string) {

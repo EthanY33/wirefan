@@ -316,6 +316,50 @@ func TestSendQueueDrainsWhilePongPending(t *testing.T) {
 	}
 }
 
+// TestPingGoesBeforeWaitingMessage: a ping that is due goes out before the next
+// message. Behind that message it could wait longer than the 5 s the library
+// gives it, and a client that was reading all the time was then disconnected for
+// a ping it never got. The pump picks one of the two at random when both are due,
+// so the ping is expected first on about half of the conns.
+func TestPingGoesBeforeWaitingMessage(t *testing.T) {
+	// One P, as on a 1 vCPU host. A ping that has to hurry then always loses.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	setKeepalive(t, 200*time.Millisecond, time.Hour)
+	setWriteDeadline(t, time.Hour)
+
+	clients := make([]*bufio.Reader, 30)
+	for i := range clients {
+		nc, br := rawPipe(t, Limits{})
+		rawSubscribe(t, nc, br, "public-x")
+		// Nobody reads the first event yet, so the second has to wait.
+		for range 2 {
+			if err := writeRawFrame(nc, 0x1, []byte(`{"type":"publish","channel":"public-x"}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		clients[i] = br
+	}
+	time.Sleep(300 * time.Millisecond) // now a ping is due on every conn
+
+	first := 0
+	for _, br := range clients {
+		var ops []byte
+		for range 2 {
+			op, _, err := readRawFrame(br)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ops = append(ops, op)
+		}
+		if bytes.Equal(ops, []byte{0x1, 0x9}) {
+			first++
+		}
+	}
+	if first == 0 {
+		t.Fatalf("on all %d conns the ping that was due went out behind the message that was waiting", len(clients))
+	}
+}
+
 // TestPingGoroutineEndsWithConn extends the goroutine-leak invariant of
 // internal/server/leak_test.go to the goroutine writePump runs each ping in.
 // That test cannot reach it: it cannot shorten the keepalive timers from

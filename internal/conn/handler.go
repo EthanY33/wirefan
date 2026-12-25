@@ -18,8 +18,8 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// Cap on channel-name byte length. Combined with the per-conn maxChannels
-// cap, this bounds how much registry memory a single connection can pin.
+// Cap on channel-name byte length. Combined with the per-conn channel cap
+// (Limits), this bounds how much registry memory a single connection can pin.
 // Without it, an authenticated peer can spam subscribes with random
 // 1 MiB names; the registry never garbage-collects, so memory grows
 // monotonically with attacker effort.
@@ -178,7 +178,7 @@ func (c *Conn) handleSubscribe(msg incoming) {
 		}
 	}
 	c.subsMu.Lock()
-	if len(c.subs) >= c.maxChannels {
+	if len(c.subs) >= c.limits.MaxChannelsPerConn {
 		c.subsMu.Unlock()
 		c.sendOpError(msg, "LIMIT_CHANNELS", "max channels per conn")
 		return
@@ -187,7 +187,7 @@ func (c *Conn) handleSubscribe(msg incoming) {
 	var subErr error
 	for i := 0; i < maxSubscribeRetries; i++ {
 		ch = c.registry.GetOrCreate(msg.Channel)
-		subErr = hub.Subscribe(ch, c, defaultMaxSubsPerChannel)
+		subErr = hub.Subscribe(ch, c, c.limits.MaxSubscribersPerChannel)
 		if subErr == nil {
 			break
 		}

@@ -387,8 +387,8 @@ not recognize as a failure of the operation it answers (§14).
 | `RATE_LIMITED`      | subscribe, unsubscribe, publish | Per-API-key budget exceeded, or the part of it that one client address may use, if the server limits that. Publish, subscribe and unsubscribe all draw from both (see §9). |
 | `RATE_LIMITED_CONN` | subscribe, unsubscribe, publish | Per-connection budget exceeded: the publish budget for `publish`, the control budget for `subscribe` and `unsubscribe` (see §9). |
 | `RESERVED_CHANNEL`  | subscribe, publish        | Client publish targeted a `_`-prefixed channel, or subscribe targeted one other than `_wirefan-stats`. |
-| `LIMIT_CHANNELS`    | subscribe                 | Conn already has 64 active subscriptions.                |
-| `LIMIT_SUBSCRIBERS` | subscribe                 | Channel already has 10 000 subscribers.                  |
+| `LIMIT_CHANNELS`    | subscribe                 | Conn already has as many active subscriptions as the server allows (default 64, `--max-channels-per-conn`). |
+| `LIMIT_SUBSCRIBERS` | subscribe                 | Channel already has as many subscribers as the server allows (default 10 000, `--max-subscribers-per-channel`). |
 | `SUBSCRIBE_FAILED`  | subscribe                 | Subscribe lost the race with the registry sweeper on all three of its attempts; safe for the client to retry (with a fresh token on `private-`/`presence-` channels, see §4). |
 
 The server checks each frame in a fixed order and reports only the first
@@ -412,7 +412,7 @@ The server closes connections with these codes:
 | 1002 | `ProtocolError`     | set by the WS library | `coder/websocket` detected a WebSocket protocol violation (for example reserved bits set, an unknown opcode or a malformed control frame). |
 | 1008 | `PolicyViolation`   | `slow consumer`  | Slow-consumer disconnect under `PolicyDisconnect` (see §11). |
 | 1008 | `PolicyViolation`   | `key revoked`    | The connection's API key was revoked with `DELETE /v1/keys/{id}` (§13). Also sent, before any `connected` frame, to a connection whose upgrade overlapped the revoke. |
-| 1009 | `MessageTooBig`     | set by the WS library | Inbound message exceeded the 64 KiB read limit (§9). |
+| 1009 | `MessageTooBig`     | set by the WS library | Inbound message exceeded the read limit (default 64 KiB, `--max-frame-bytes`, §9). |
 | 1011 | `InternalError`     | `send chan full at start` | The `connected` frame could not be queued at connection start. The send buffer is new and empty at that point, so this is not expected in practice. |
 
 Delivery of these close frames is best-effort. After a 1002 or 1009 the
@@ -438,19 +438,26 @@ way. The server never sends 1003 (`UnsupportedData`).
 
 ## 9. Limits
 
-| Limit                            | Value          | Source                                           |
+| Limit                            | Default        | Set with                                         |
 | -------------------------------- | -------------- | ------------------------------------------------ |
-| Max inbound message size         | 64 KiB         | `internal/conn/pumps.go` (`SetReadLimit`)        |
-| Max channel name length          | 128 bytes      | `maxChannelNameLen` in `handler.go`              |
-| Max channels per connection      | 64             | `defaultMaxChannelsPerConn` in `conn.go`         |
-| Max subscribers per channel      | 10 000         | `defaultMaxSubsPerChannel` in `conn.go`          |
-| Rate per API key (publish, subscribe and unsubscribe combined), sustained / burst | 100 / sec, 200 | `ratelimit.New(100, 200, …)` in `cmd/wirefan/main.go` |
-| Rate per client address on one API key (publish, subscribe and unsubscribe combined), sustained / burst | off (set with `WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` env); IPv6 counted per /64 | `parseKeyIPLimit` in `cmd/wirefan/main.go` |
-| Publish rate per connection, sustained / burst | 50 / sec, 100 | `defaultConnPublishRate` / `defaultConnPublishBurst` in `conn.go` |
-| Subscribe + unsubscribe rate per connection, sustained / burst | 20 / sec, 64 | `defaultConnControlRate` / `defaultConnControlBurst` in `conn.go` |
-| Active conns per source IP       | 200 (override: `WIREFAN_IP_CAP` env); IPv6 counted per /64 | `defaultIPCap` and `ipCapKey` in `internal/server/upgrade.go` |
-| Per-conn send buffer             | 256 messages; once it holds 64, at most 1 MiB | `sendChanSize`, `sendUnmeteredFrames` and `sendQueueBytes` in `conn.go` |
-| Token TTL                        | 5 min          | `internal/server/rest.go`                        |
+| Max inbound message size         | 64 KiB         | `--max-frame-bytes`                              |
+| Max channel name length          | 128 bytes      | fixed (`maxChannelNameLen` in `internal/conn/handler.go`) |
+| Max channels per connection      | 64             | `--max-channels-per-conn`                        |
+| Max subscribers per channel      | 10 000         | `--max-subscribers-per-channel`                  |
+| Rate per API key (publish, subscribe and unsubscribe combined), sustained / burst | 100 / sec, 200 | `--key-rate`, `--key-burst` |
+| Rate per client address on one API key (publish, subscribe and unsubscribe combined), sustained / burst | off; IPv6 counted per /64 | `WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST` env |
+| Publish rate per connection, sustained / burst | 50 / sec, 100 | `--conn-publish-rate`, `--conn-publish-burst` |
+| Subscribe + unsubscribe rate per connection, sustained / burst | 20 / sec, 64 | the rate is fixed; the burst is the max channels per connection if that is more than 64 |
+| Active conns per source IP       | 200; IPv6 counted per /64 | `WIREFAN_IP_CAP` env |
+| Per-conn send buffer             | 256 messages; once it holds 64, at most 1 MiB | the number is 56 more than the burst per API key, or than the two bursts per connection together, if that is more than 256; the rest is fixed |
+| Token TTL                        | 5 min          | fixed (`internal/server/rest.go`)                |
+
+An operator can change the limits that name a flag or a variable, so a
+client should act on the error codes in §7 instead of assuming these
+numbers. [`DEPLOY.md`](DEPLOY.md) ("Tuning limits") has the range of each
+flag. The defaults are in `internal/conn/conn.go`, except for the two per
+client address or source IP (`parseKeyIPLimit` in `cmd/wirefan/main.go`,
+`defaultIPCap` in `internal/server/upgrade.go`).
 
 Every publish, subscribe and unsubscribe is charged first to the
 connection's own bucket for its kind (publish, or control for subscribe
@@ -472,12 +479,16 @@ this API key`, and a client should treat it like any other
 `RATE_LIMITED`. Addresses are counted as in §3.2: IPv4 clients by their
 full address, IPv6 clients by their /64 prefix.
 
-The send buffer holds more messages than the largest burst one API
-key's limits admit (200), so such a burst cannot by itself fill the
-buffer of a subscriber that is reading. Two cases fall outside that:
-bursts from several keys that reach one subscriber at the same moment,
-and a burst of more than 64 messages that also totals more than 1 MiB,
-which fits only as far as the subscriber drains it while it arrives. The
+The send buffer grows with `--key-burst`, and with
+`--conn-publish-burst` and `--max-channels-per-conn` when those two
+together are more. It has room for an answer to everything one connection
+may send at once, and it holds more messages than the largest burst one
+API key's limits admit (by default 200), so such a burst cannot by itself
+fill the buffer of a subscriber that is reading. Two cases fall outside
+that: bursts from several keys that reach one subscriber at the same
+moment, and a burst of more than 64 messages that also totals more than
+1 MiB, which fits only as far as the subscriber drains it while it
+arrives. The
 server yields after each admitted publish, so every frame is handed to
 each subscriber's socket before the next one is queued. That keeps a
 single connection's burst clean only for subscribers whose connection
@@ -485,14 +496,16 @@ takes the data as fast as it is published, such as a reverse proxy on
 the same host. A subscriber on a slower link, or any subscriber while
 the server is short of CPU, is still closed with 1008 once more than 64
 messages totalling more than 1 MiB are waiting for it, even though it is
-reading. A burst of at most 64 messages, or of less than 1 MiB in total,
-cannot be refused however slowly the subscriber drains. Several
-connections publishing large bursts at the same moment on several CPUs,
-or on several keys, still depend on draining and can close subscribers
-that are reading.
-The first 64 queued messages are accepted whatever their size, so the
-most one connection can have queued is 64 messages of 64 KiB, about
-4 MiB.
+reading. At the default message size, a burst of at most 64 messages, or
+of less than 1 MiB in total, cannot be refused however slowly the
+subscriber drains. Several connections publishing large bursts at the
+same moment on several CPUs, or on several keys, still depend on draining
+and can close subscribers that are reading.
+The first 64 queued messages are accepted whatever their size, as long as
+the queue stays within about 4 MiB in total. At the default message size
+64 of them always fit. With `--max-frame-bytes` at 1 MiB only four
+messages of that size do, so a short burst of them can close a subscriber
+that is reading.
 
 ## 10. Ordering guarantees
 

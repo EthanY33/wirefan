@@ -1,6 +1,7 @@
 package conn
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,20 +23,20 @@ import (
 
 const protocolVersion = "v1"
 
-// Send queue bounds (sendQueue). A frame is queued while the queue holds
-// fewer than sendChanSize frames and either fewer than sendUnmeteredFrames
-// frames or, with the new frame, at most sendQueueBytes.
+// Send queue bounds (sendQueue). A frame is queued while there is a slot free
+// for it and the queue, with the new frame, holds at most sendQueueMaxBytes or,
+// once sendUnmeteredFrames frames are in it, at most sendQueueBytes.
 const (
-	// sendChanSize is the frame bound. Keep it above the largest burst the
-	// rate limiters admit: the per-key burst of 200 (cmd/wirefan/main.go:
-	// run). Every conn on a key draws on that bucket, so the per-conn
-	// bursts below cannot exceed it between them. readPump handles a burst
-	// that is already in its socket buffer in one run, so on one CPU every
-	// frame of it would be queued before a subscriber's writePump got a
-	// turn; at 64 slots a 100-frame burst closed subscribers that were
-	// reading normally. handlePublish therefore also yields after each
-	// admitted publish, so writePumps drain between the frames of a burst, as
-	// far as each peer's socket takes the data.
+	// sendChanSize is how many frames the queue holds, unless a higher burst
+	// makes it longer (Limits.sendQueueSlots). Keep it above the largest
+	// burst the rate limiters admit: the per-key burst (defaultKeyBurst). Every
+	// conn on a key draws on that bucket, so the per-conn bursts below cannot
+	// exceed it between them. readPump handles a burst that is already in its
+	// socket buffer in one run, so on one CPU every frame of it would be queued
+	// before a subscriber's writePump got a turn; at 64 slots a 100-frame burst
+	// closed subscribers that were reading normally. handlePublish therefore
+	// also yields after each admitted publish, so writePumps drain between the
+	// frames of a burst, as far as each peer's socket takes the data.
 	// Each slot costs 24 bytes per conn whether it is used or not.
 	sendChanSize = 256
 
@@ -44,12 +45,20 @@ const (
 	// frames of the 64 KiB inbound cap, about 16 MiB.
 	sendQueueBytes = 1 << 20
 
-	// sendUnmeteredFrames is how many frames the queue takes whatever
-	// their size. It is the old frame bound, kept so that nothing that
-	// fitted before is refused now; sendQueueBytes applies from there on.
+	// sendUnmeteredFrames is how many frames the queue takes before
+	// sendQueueBytes applies. It is the old frame bound, kept so that nothing
+	// that fitted before is refused now.
 	// The most a conn can have queued is therefore what it was before: 64
 	// frames of the 64 KiB inbound cap, about 4 MiB.
 	sendUnmeteredFrames = 64
+
+	// sendQueueMaxBytes bounds those first frames as well, for a server that
+	// accepts larger messages (Limits.MaxFrameBytes). Without it 64 events of
+	// 1 MiB could wait for one conn. At the default limits nothing can reach
+	// it: the count is then at most 65 events, the 64 in the queue and one that
+	// writePump has taken but not subtracted yet, and an event is at most 158
+	// bytes larger than the message it came in.
+	sendQueueMaxBytes = 66 * (64 << 10)
 )
 
 // Keepalive timers. writePump pings every pingInterval and ends the conn when
@@ -114,13 +123,36 @@ type Conn struct {
 	subs          map[string]*registry.Channel
 	subsMu        sync.Mutex
 	closed        atomic.Bool
-	maxChannels   int
+	limits        Limits // with the defaults filled in
 }
 
-// Spec'd resource limits. Hardcoded until flag wiring lands.
+// Limits are the resource limits an operator can set: parseFlags in
+// cmd/wirefan/main.go has a flag for each and says which values it accepts. A
+// field that is 0 means its default.
+type Limits struct {
+	// Requests (publish, subscribe and unsubscribe) per second for one API key,
+	// all its conns together, and how many of them may come at once. The bucket
+	// itself is Deps.RateLimit; a conn only sizes its send queue by the burst.
+	KeyRate, KeyBurst int
+
+	// Publishes per second for one conn, and how many of them may come at once.
+	ConnPublishRate, ConnPublishBurst int
+
+	MaxChannelsPerConn       int // channels one conn may be subscribed to
+	MaxSubscribersPerChannel int // conns that may be subscribed to one channel
+	MaxFrameBytes            int // size of one inbound message
+}
+
+// Defaults of the Limits, and the control rate, which no flag changes.
 const (
 	defaultMaxChannelsPerConn = 64
 	defaultMaxSubsPerChannel  = 10000
+	defaultMaxFrameBytes      = 64 << 10
+
+	// Per-API-key rate, shared by all conns on the key. sendChanSize has to
+	// stay above the burst.
+	defaultKeyRate  = 100
+	defaultKeyBurst = 200
 
 	// Per-conn publish rate. The per-API-key bucket is shared across all
 	// conns owned by a key; this layer bounds what a single socket can push,
@@ -134,13 +166,44 @@ const (
 	// Per-conn subscribe/unsubscribe rate. Control ops also draw from the
 	// shared per-API-key bucket, so without this layer one socket spamming
 	// junk unsubscribes could drain the key's budget and lock every other
-	// client on the key out. The burst equals the per-conn channel cap so a
-	// client re-joining a full channel set after a reconnect never trips
-	// it; 20/s sustained is far above what a UI changes its subscriptions
-	// at and well below the per-key refill, so one socket cannot empty it.
+	// client on the key out. The burst equals the per-conn channel cap, and
+	// rises with it (Limits.controlBurst), so a client re-joining a full
+	// channel set after a reconnect never trips it; 20/s sustained is far
+	// above what a UI changes its subscriptions at and well below the per-key
+	// refill, so one socket cannot empty it.
 	defaultConnControlRate  = 20
 	defaultConnControlBurst = defaultMaxChannelsPerConn
 )
+
+// WithDefaults returns l with the default in every field that is 0.
+func (l Limits) WithDefaults() Limits {
+	return Limits{
+		KeyRate:                  cmp.Or(l.KeyRate, defaultKeyRate),
+		KeyBurst:                 cmp.Or(l.KeyBurst, defaultKeyBurst),
+		ConnPublishRate:          cmp.Or(l.ConnPublishRate, defaultConnPublishRate),
+		ConnPublishBurst:         cmp.Or(l.ConnPublishBurst, defaultConnPublishBurst),
+		MaxChannelsPerConn:       cmp.Or(l.MaxChannelsPerConn, defaultMaxChannelsPerConn),
+		MaxSubscribersPerChannel: cmp.Or(l.MaxSubscribersPerChannel, defaultMaxSubsPerChannel),
+		MaxFrameBytes:            cmp.Or(l.MaxFrameBytes, defaultMaxFrameBytes),
+	}
+}
+
+// sendQueueSlots is how many frames a conn's send queue holds: as many more
+// than the largest burst as sendChanSize is above the default key burst, and
+// never fewer than sendChanSize. That is the burst of the key or, if it is more,
+// all that one conn may send at once: a request the key refuses gets an answer
+// too, and every answer waits in this queue. It is not a flag, because a queue
+// shorter than the burst disconnects clients that are reading (see sendChanSize).
+func (l Limits) sendQueueSlots() int {
+	burst := max(l.KeyBurst, l.ConnPublishBurst+l.controlBurst())
+	return max(sendChanSize, burst+sendChanSize-defaultKeyBurst)
+}
+
+// controlBurst is how many subscribes and unsubscribes one conn may send at
+// once: enough to join as many channels as it may hold.
+func (l Limits) controlBurst() int {
+	return max(defaultConnControlBurst, l.MaxChannelsPerConn)
+}
 
 // APIKeyID implements the hub tracked-conn interface: Hub.CloseKey matches
 // conns to a revoked key by it, and Hub.Add refuses a conn by it once its key
@@ -214,13 +277,14 @@ func WithNetConn(ctx context.Context, nc net.Conn) context.Context {
 }
 
 // Deps bundles the long-lived dependencies a Conn needs. All fields except
-// ReplayCache, KeyIPLimit and IPKey are required. ReplayCache may be nil to
-// disable subscribe-token replay protection (used by tests; production callers
-// pass a process-wide cache so a leaked subscribe token cannot be reused within
-// its 5-minute window). KeyIPLimit limits how much of an API key's budget
+// ReplayCache, KeyIPLimit, IPKey and Limits are required. ReplayCache may be nil
+// to disable subscribe-token replay protection (used by tests; production
+// callers pass a process-wide cache so a leaked subscribe token cannot be reused
+// within its 5-minute window). KeyIPLimit limits how much of an API key's budget
 // (RateLimit) one client address may use; nil means no such limit. IPKey is
 // this conn's client address in the form the per-IP connection cap counts by,
-// and only KeyIPLimit uses it.
+// and only KeyIPLimit uses it. RateLimit has to have the KeyRate and KeyBurst of
+// Limits, because the send queue is sized by that burst.
 type Deps struct {
 	Registry      registry.Registry
 	SigningSecret string
@@ -231,18 +295,20 @@ type Deps struct {
 	IPKey         string
 	Policy        Policy
 	Hub           *hub.Hub
+	Limits        Limits
 }
 
 // Run owns the conn for its lifetime. Returns when ctx is canceled or peer disconnects.
 func Run(ctx context.Context, ws *websocket.Conn, socketID, apiKeyID string, d Deps) error {
 	netConn, _ := ctx.Value(netConnKey{}).(net.Conn)
+	limits := d.Limits.WithDefaults()
 	c := &Conn{
 		ws:            ws,
 		netConn:       netConn,
 		closeTimeout:  closeHandshakeTimeout,
 		socketID:      socketID,
 		apiKeyID:      apiKeyID,
-		send:          newSendQueue(),
+		send:          newSendQueueSize(limits.sendQueueSlots()),
 		registry:      d.Registry,
 		signingSecret: d.SigningSecret,
 		replayCache:   d.ReplayCache,
@@ -250,12 +316,12 @@ func Run(ctx context.Context, ws *websocket.Conn, socketID, apiKeyID string, d D
 		rateLimit:     d.RateLimit,
 		keyIPLimit:    d.KeyIPLimit,
 		keyIPBucket:   apiKeyID + "|" + d.IPKey,
-		connRate:      rate.NewLimiter(rate.Limit(defaultConnPublishRate), defaultConnPublishBurst),
-		controlRate:   rate.NewLimiter(rate.Limit(defaultConnControlRate), defaultConnControlBurst),
+		connRate:      rate.NewLimiter(rate.Limit(limits.ConnPublishRate), limits.ConnPublishBurst),
+		controlRate:   rate.NewLimiter(rate.Limit(defaultConnControlRate), limits.controlBurst()),
 		policy:        d.Policy,
 		closeReq:      make(chan struct{}, 1),
 		subs:          map[string]*registry.Channel{},
-		maxChannels:   defaultMaxChannelsPerConn,
+		limits:        limits,
 	}
 
 	// runCtx exists before Hub.Add so a Drain that force-closes this conn

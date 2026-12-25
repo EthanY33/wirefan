@@ -56,11 +56,12 @@ func versionLine() string {
 // wires together before handing deps to server.New.
 type appConfig struct {
 	srv         server.Config
-	store       string // "sqlite" | "memory"
-	dbPath      string // sqlite file path; empty means <state-dir>/wirefan.db
-	registry    string // "sync-map" | "sharded"
-	fanout      string // "per-conn" | "sharded"
-	showVersion bool   // --version: print versionLine and exit
+	store       string      // "sqlite" | "memory"
+	dbPath      string      // sqlite file path; empty means <state-dir>/wirefan.db
+	registry    string      // "sync-map" | "sharded"
+	fanout      string      // "per-conn" | "sharded"
+	limits      conn.Limits // a field that is 0 means its default
+	showVersion bool        // --version: print versionLine and exit
 }
 
 func main() {
@@ -203,7 +204,8 @@ func run(ctx context.Context, cfg appConfig) error {
 	// server.Run closes the fanout on graceful shutdown; this defer covers
 	// early-error returns before Run starts. Close is idempotent.
 	defer func() { _ = fan.Close() }()
-	rl := ratelimit.New(100, 200, time.Hour)
+	limits := cfg.limits.WithDefaults()
+	rl := ratelimit.New(limits.KeyRate, limits.KeyBurst, time.Hour)
 	defer rl.Close()
 	// Off, and nil, unless the operator set it. Client addresses come and go
 	// far more than keys do, so an idle one is forgotten sooner.
@@ -223,6 +225,7 @@ func run(ctx context.Context, cfg appConfig) error {
 		KeyIPLimit:    keyIPLimit,
 		Policy:        conn.PolicyDisconnect{},
 		Hub:           h,
+		Limits:        limits,
 	})
 	// Stats publisher: emits live gauges on the _wirefan-stats channel.
 	// Every value, channel count included, comes from the same collectors
@@ -305,6 +308,9 @@ func ensureStateDir() (string, error) {
 // --allowed-origins is required: refusing to start when an entry matches
 // every origin ("*", "**", "https://*", ...) outside --dev makes "skip origin check" an explicit choice rather than the
 // silent default it used to be.
+//
+// The resource limits default to what 1.0 had built in. docs/DEPLOY.md,
+// "Tuning limits", says what raising each one costs.
 func parseFlags(args []string) (appConfig, error) {
 	fs := flag.NewFlagSet("wirefan", flag.ContinueOnError)
 	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/health, static client)")
@@ -315,6 +321,24 @@ func parseFlags(args []string) (appConfig, error) {
 	dbPath := fs.String("db-path", "", "sqlite database file (default <state-dir>/wirefan.db; state dir is $WIREFAN_STATE_DIR or ./var)")
 	registryKind := fs.String("registry", "sync-map", "channel registry implementation: sync-map or sharded")
 	fanoutKind := fs.String("fanout", "per-conn", "fanout implementation: per-conn or sharded (worker pool sized to GOMAXPROCS)")
+	limits := conn.Limits{}.WithDefaults()
+	limitFlags := []struct {
+		name     string
+		value    *int
+		min, max int
+		usage    string
+	}{
+		{"key-rate", &limits.KeyRate, 1, 1_000_000, "publishes, subscribes and unsubscribes per second for one API key, all its connections together"},
+		{"key-burst", &limits.KeyBurst, 1, 4096, "publishes, subscribes and unsubscribes one API key may send at once"},
+		{"conn-publish-rate", &limits.ConnPublishRate, 1, 1_000_000, "publishes per second for one connection"},
+		{"conn-publish-burst", &limits.ConnPublishBurst, 1, 4096, "how many publishes one connection may send at once"},
+		{"max-channels-per-conn", &limits.MaxChannelsPerConn, 1, 4096, "channels one connection may be subscribed to"},
+		{"max-subscribers-per-channel", &limits.MaxSubscribersPerChannel, 1, 1_000_000, "connections that may be subscribed to one channel"},
+		{"max-frame-bytes", &limits.MaxFrameBytes, 1024, 1 << 20, "size in bytes of the largest message a client may send"},
+	}
+	for _, f := range limitFlags {
+		fs.IntVar(f.value, f.name, *f.value, fmt.Sprintf("%s, %d to %d", f.usage, f.min, f.max))
+	}
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return appConfig{}, err
@@ -333,6 +357,11 @@ func parseFlags(args []string) (appConfig, error) {
 	}
 	if *fanoutKind != "per-conn" && *fanoutKind != "sharded" {
 		return appConfig{}, errors.New("--fanout must be per-conn or sharded")
+	}
+	for _, f := range limitFlags {
+		if *f.value < f.min || *f.value > f.max {
+			return appConfig{}, fmt.Errorf("--%s must be from %d to %d, not %d", f.name, f.min, f.max, *f.value)
+		}
 	}
 	if *origins == "" {
 		return appConfig{}, errors.New("--allowed-origins is required (use --allowed-origins=https://your.host or pass --dev with --allowed-origins=*)")
@@ -390,5 +419,6 @@ func parseFlags(args []string) (appConfig, error) {
 		dbPath:   *dbPath,
 		registry: *registryKind,
 		fanout:   *fanoutKind,
+		limits:   limits,
 	}, nil
 }

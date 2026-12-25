@@ -66,15 +66,23 @@ func (c *Conn) writePump(ctx context.Context) error {
 				continue
 			}
 			pinging = true
+			running := make(chan struct{})
 			go func() {
 				pctx, cancel := context.WithTimeout(pingCtx, wait)
 				defer cancel()
+				close(running)
 				err := c.ws.Ping(pctx)
 				if overdue(pctx, err) {
 					c.setCloseCause("liveness")
 				}
 				pong <- err
 			}()
+			// Wait for the goroutine, so that the ping goes out before the next
+			// message. The library gives a ping 5 s to be sent, and behind a message
+			// it waits as long as the client takes to read that one, up to
+			// writeDeadline. A client that was reading all the time then lost its
+			// conn for not answering a ping it was never sent.
+			<-running
 		case err := <-pong:
 			pinging = false
 			if err != nil {
@@ -93,7 +101,7 @@ func (c *Conn) writePump(ctx context.Context) error {
 // Binary frames are refused with BAD_FRAME and never reach handle: the
 // transport is text-only (docs/PROTOCOL.md §2).
 func (c *Conn) readPump(ctx context.Context) error {
-	c.ws.SetReadLimit(64 * 1024)
+	c.ws.SetReadLimit(int64(c.limits.MaxFrameBytes))
 	for {
 		typ, raw, err := c.ws.Read(ctx)
 		if err != nil {

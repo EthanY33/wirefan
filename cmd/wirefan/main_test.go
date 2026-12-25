@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EthanY33/wirefan/internal/conn"
 	"github.com/EthanY33/wirefan/internal/server"
 	"github.com/coder/websocket"
 )
@@ -145,6 +147,60 @@ func TestRunBootsWithShardedSelections(t *testing.T) {
 	}
 }
 
+// TestParseFlagsLimits: without a flag every limit is what 1.0 had built in, a
+// flag changes its own limit and no other, and a value outside its range is
+// refused by name.
+func TestParseFlagsLimits(t *testing.T) {
+	parse := func(args ...string) (conn.Limits, error) {
+		cfg, err := parseFlags(append([]string{"--allowed-origins=https://example.com"}, args...))
+		return cfg.limits, err
+	}
+	defaults := conn.Limits{
+		KeyRate:                  100,
+		KeyBurst:                 200,
+		ConnPublishRate:          50,
+		ConnPublishBurst:         100,
+		MaxChannelsPerConn:       64,
+		MaxSubscribersPerChannel: 10000,
+		MaxFrameBytes:            65536,
+	}
+	if got, err := parse(); err != nil || got != defaults {
+		t.Errorf("without a flag: got %+v and error %v, want %+v", got, err, defaults)
+	}
+
+	for _, f := range []struct {
+		name     string
+		field    func(*conn.Limits) *int
+		min, max int
+	}{
+		{"key-rate", func(l *conn.Limits) *int { return &l.KeyRate }, 1, 1000000},
+		{"key-burst", func(l *conn.Limits) *int { return &l.KeyBurst }, 1, 4096},
+		{"conn-publish-rate", func(l *conn.Limits) *int { return &l.ConnPublishRate }, 1, 1000000},
+		{"conn-publish-burst", func(l *conn.Limits) *int { return &l.ConnPublishBurst }, 1, 4096},
+		{"max-channels-per-conn", func(l *conn.Limits) *int { return &l.MaxChannelsPerConn }, 1, 4096},
+		{"max-subscribers-per-channel", func(l *conn.Limits) *int { return &l.MaxSubscribersPerChannel }, 1, 1000000},
+		{"max-frame-bytes", func(l *conn.Limits) *int { return &l.MaxFrameBytes }, 1024, 1048576},
+	} {
+		t.Run(f.name, func(t *testing.T) {
+			for _, n := range []int{f.min, f.max} {
+				want := defaults
+				*f.field(&want) = n
+				if got, err := parse(fmt.Sprintf("--%s=%d", f.name, n)); err != nil || got != want {
+					t.Errorf("%d: got %+v and error %v, want %+v", n, got, err, want)
+				}
+			}
+			// 0 means the default inside the server, but it is not a value an
+			// operator can ask for.
+			for _, n := range []int{f.min - 1, f.max + 1, 0, -1} {
+				_, err := parse(fmt.Sprintf("--%s=%d", f.name, n))
+				if want := fmt.Sprintf("--%s must be from %d to %d", f.name, f.min, f.max); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%d: got error %v, want one that says %q", n, err, want)
+				}
+			}
+		})
+	}
+}
+
 // TestParseKeyIPLimit: the per-address limit is off unless a rate is set, and
 // a value that cannot be used is a warning that names the variable, never a
 // server that does not start.
@@ -187,28 +243,23 @@ func TestParseKeyIPLimit(t *testing.T) {
 	}
 }
 
-// TestKeyIPLimitReachesConns sets the per-address limit the way an operator
-// does and checks that it applies to a connected client.
-func TestKeyIPLimitReachesConns(t *testing.T) {
+// serveFlags runs a server with the given flags, and with listeners and an
+// in-memory key store of its own. It mints an API key there and returns a func
+// that opens a connection with it.
+func serveFlags(t *testing.T, flags ...string) func() *websocket.Conn {
+	t.Helper()
 	t.Setenv("WIREFAN_STATE_DIR", t.TempDir())
 	t.Setenv("WIREFAN_ADMIN_TOKEN", "test-admin-token")
-	t.Setenv("WIREFAN_KEY_IP_RATE", "1")
-	t.Setenv("WIREFAN_KEY_IP_BURST", "5")
 	pubAddr, admAddr := freeAddr(t), freeAddr(t)
+	cfg, err := parseFlags(append([]string{
+		"--allowed-origins=https://example.com", "--store=memory", "--listen=" + pubAddr, "--admin-addr=" + admAddr,
+	}, flags...))
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() {
-		done <- run(ctx, appConfig{
-			srv: server.Config{
-				Addr:           pubAddr,
-				AdminAddr:      admAddr,
-				AllowedOrigins: []string{"*"},
-			},
-			store:    "memory",
-			registry: "sync-map",
-			fanout:   "per-conn",
-		})
-	}()
+	go func() { done <- run(ctx, cfg) }()
 	t.Cleanup(func() {
 		cancel()
 		<-done
@@ -233,14 +284,89 @@ func TestKeyIPLimitReachesConns(t *testing.T) {
 		t.Fatalf("mint key: status %d, id %q, err %v", resp.StatusCode, key.ID, err)
 	}
 
-	c, _, err := websocket.Dial(ctx, "ws://"+pubAddr+"/v1/connect?key="+key.ID, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
+	return func() *websocket.Conn {
+		t.Helper()
+		c, _, err := websocket.Dial(ctx, "ws://"+pubAddr+"/v1/connect?key="+key.ID, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = c.CloseNow() })
+		if _, _, err := c.Read(ctx); err != nil {
+			t.Fatalf("hello: %v", err)
+		}
+		return c
 	}
-	defer func() { _ = c.CloseNow() }()
-	if _, _, err := c.Read(ctx); err != nil {
-		t.Fatalf("hello: %v", err)
+}
+
+// TestLimitFlagsReachConns sets every limit flag and has clients run into each
+// limit. A flag that is parsed and then not passed on would do nothing.
+func TestLimitFlagsReachConns(t *testing.T) {
+	const maxFrame = 1024
+	dial := serveFlags(t,
+		"--max-channels-per-conn=2", "--max-subscribers-per-channel=1", fmt.Sprintf("--max-frame-bytes=%d", maxFrame),
+		"--conn-publish-rate=1", "--conn-publish-burst=3", "--key-rate=1", "--key-burst=20")
+	a, b := dial(), dial()
+	ctx := context.Background()
+
+	// Both rates let one more through each second, so the server would have to
+	// spend half a minute on one of the floods before it refused none.
+	const flood = 60
+	for _, step := range []struct {
+		client       *websocket.Conn
+		typ, channel string
+		times        int
+		want, rest   string // the type or error code of the answer, and of the others in a flood
+	}{
+		{a, "subscribe", "public-1", 1, "subscribed", ""},
+		{a, "subscribe", "public-2", 1, "subscribed", ""},
+		{a, "subscribe", "public-3", 1, "LIMIT_CHANNELS", ""},
+		{b, "subscribe", "public-1", 1, "LIMIT_SUBSCRIBERS", ""},
+		{a, "publish", "public-1", flood, "RATE_LIMITED_CONN", "event"},
+		{b, "unsubscribe", "public-1", flood, "RATE_LIMITED", "unsubscribed"},
+	} {
+		request := fmt.Sprintf(`{"type":%q,"channel":%q}`, step.typ, step.channel)
+		for i := 0; i < step.times; i++ {
+			if err := step.client.Write(ctx, websocket.MessageText, []byte(request)); err != nil {
+				t.Fatalf("%s: %v", request, err)
+			}
+		}
+		got := map[string]int{}
+		for i := 0; i < step.times; i++ {
+			_, raw, err := step.client.Read(ctx)
+			var reply struct{ Type, Code string }
+			if err == nil {
+				err = json.Unmarshal(raw, &reply)
+			}
+			if err != nil {
+				t.Fatalf("answer to %s: %v", request, err)
+			}
+			if reply.Type == "error" {
+				reply.Type = reply.Code
+			}
+			got[reply.Type]++
+		}
+		if got[step.want] == 0 || got[step.want]+got[step.rest] != step.times {
+			t.Fatalf("%d times %s: got %v, want %s", step.times, request, got, step.want)
+		}
 	}
+
+	// One byte over, so that the server reads all of it before it closes. Data it
+	// left unread could reset the connection and lose the close frame.
+	if err := a.Write(ctx, websocket.MessageText, bytes.Repeat([]byte("x"), maxFrame+1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+		t.Fatalf("a message of %d bytes: got %v, want close code 1009", maxFrame+1, err)
+	}
+}
+
+// TestKeyIPLimitReachesConns sets the per-address limit the way an operator
+// does and checks that it applies to a connected client.
+func TestKeyIPLimitReachesConns(t *testing.T) {
+	t.Setenv("WIREFAN_KEY_IP_RATE", "1")
+	t.Setenv("WIREFAN_KEY_IP_BURST", "5")
+	c := serveFlags(t)()
+	ctx := context.Background()
 
 	// Inside the limits of the conn and of the key, so only the per-address
 	// limit can refuse any. It lets one more through each second, so the server
@@ -263,6 +389,30 @@ func TestKeyIPLimitReachesConns(t *testing.T) {
 	}
 	if admitted := sent - refused; refused == 0 || admitted < 5 {
 		t.Fatalf("%d of %d requests from one address at once were admitted, want at least the burst of 5 and not all", admitted, sent)
+	}
+}
+
+// TestKeyRateReachesConns: the floods in TestLimitFlagsReachConns are refused in
+// part at any rate, so they would not notice a server that ignores --key-rate. One
+// client here sends twice the burst, each request after the answer to the one
+// before. That is far slower than the rate allows, so nothing may be refused, but
+// far faster than the default rate allows.
+func TestKeyRateReachesConns(t *testing.T) {
+	c := serveFlags(t, "--key-rate=1000000", "--key-burst=1000", "--conn-publish-rate=1000000", "--conn-publish-burst=4096")()
+	ctx := context.Background()
+	request := `{"type":"subscribe","channel":"public-x"}`
+	for i := 1; i <= 2000; i++ {
+		if err := c.Write(ctx, websocket.MessageText, []byte(request)); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		_, reply, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("answer to request %d: %v", i, err)
+		}
+		if bytes.Contains(reply, []byte(`"type":"error"`)) {
+			t.Fatalf("request %d of a key that may send 1000000 a second: %s", i, reply)
+		}
+		request = `{"type":"publish","channel":"public-x"}`
 	}
 }
 

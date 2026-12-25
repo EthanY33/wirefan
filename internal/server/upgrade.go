@@ -90,6 +90,7 @@ type UpgradeDeps struct {
 	KeyIPLimit     *ratelimit.Limiter // optional, as in server.Deps
 	Policy         conn.Policy
 	Hub            *hub.Hub
+	Limits         conn.Limits // optional, as in server.Deps
 	// Draining reports whether shutdown has started; nil means never. While
 	// it is true, upgrades get a 503 before any other check.
 	Draining func() bool
@@ -331,5 +332,6 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		IPKey:         ip,
 		Policy:        h.deps.Policy,
 		Hub:           h.deps.Hub,
+		Limits:        h.deps.Limits,
 	})
 }

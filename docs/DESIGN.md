@@ -873,17 +873,17 @@ Every limit exists to bound a specific failure mode. Sources:
 `internal/server/rest.go`, `internal/server/server.go`,
 `cmd/wirefan/main.go`.
 
-| Limit                           | Value         | Bounds                                                   |
+| Limit                           | Default       | Bounds                                                   |
 | ------------------------------- | ------------- | -------------------------------------------------------- |
-| Max inbound message size        | 64 KiB        | Per-conn memory; runaway publish payloads.               |
+| Max inbound message size        | 64 KiB (`--max-frame-bytes`) | Per-conn memory; runaway publish payloads. |
 | Max channel name length         | 128 bytes     | Registry memory one conn can pin; the longest name an error frame echoes. |
-| Max channels per connection     | 64            | Single-conn worst case for the registry.                 |
-| Max subscribers per channel     | 10 000        | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
-| Send chan size                  | 256 frames; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading; the first 64 frames are taken at any size, so the most one conn queues is 64 frames of 64 KiB (about 4 MiB). |
-| Rate per API key, sustained / burst | 100/s / 200 | Shared by every conn on the key; publish, subscribe and unsubscribe all draw from it. |
+| Max channels per connection     | 64 (`--max-channels-per-conn`) | Single-conn worst case for the registry. |
+| Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
+| Send chan size                  | 256 frames, or 56 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading, and than one conn may send at once, so every request gets its answer; the first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
+| Rate per API key, sustained / burst | 100/s / 200 (`--key-rate`, `--key-burst`) | Shared by every conn on the key; publish, subscribe and unsubscribe all draw from it. |
 | Rate per client address on one API key, sustained / burst | off (`WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`) | What one visitor may take of a key that many people share; charged after the per-connection bucket and before the per-key one. IPv6 counted per /64. |
-| Publish rate per connection, sustained / burst | 50/s / 100 | One socket's publishes, charged before the per-key bucket. |
-| Subscribe/unsubscribe rate per connection, sustained / burst | 20/s / 64 | One socket's control ops, charged before the per-key bucket. |
+| Publish rate per connection, sustained / burst | 50/s / 100 (`--conn-publish-rate`, `--conn-publish-burst`) | One socket's publishes, charged before the per-key bucket. |
+| Subscribe/unsubscribe rate per connection, sustained / burst | 20/s / 64, or the channel cap if that is more | One socket's control ops, charged before the per-key bucket. |
 | Active conns per source IP      | 200 (`WIREFAN_IP_CAP`) | Phantom-conn / runaway-tab bound; IPv6 counted per /64. |
 | Token TTL                       | 5 min         | Replay window.                                           |
 | Ping interval / pong wait       | 30 s / 10 s   | Dead-peer detection (no read deadline, see below).       |
@@ -904,7 +904,9 @@ client that answers pings now stays connected indefinitely. This
 also departs from the spec's heartbeat line (30 s ping, 60 s pong
 timeout, read deadline reset on any inbound message): the 10 s pong
 wait finds dead peers sooner, and nothing needs resetting on data
-frames.
+frames. A ping that is due goes out before the next message, because
+coder/websocket gives up on one that has waited 5 s to be sent, and a slow
+client can take longer than that to read a large message.
 
 **Per-connection buckets are charged first (1.0).** Every conn on a
 key shares one per-key bucket, and publish, subscribe and unsubscribe
@@ -933,6 +935,22 @@ it to `conn.Run` in `Deps.IPKey`. This bounds how many requests an
 address sends, not how large they are. It is off by default: that is how
 1.0 behaves, and people behind one shared address also share its bucket.
 
+**Two sizes follow from other flags instead of having their own.** The send
+chan has to hold more frames than the largest burst the per-key bucket
+admits. When it did not, a burst within the limits disconnected clients
+that were reading (`11519df`). It also has to hold an answer to everything
+one conn may send at once: a request the key refuses is answered too, and
+an answer that finds the chan full is lost. So it grows with `--key-burst`,
+or with `--conn-publish-burst` and `--max-channels-per-conn` when those two
+together are more (`Limits.sendQueueSlots` in `internal/conn/conn.go`), and
+no flag can make it shorter. The control burst follows
+`--max-channels-per-conn`, so that a client can still rejoin all of its
+channels at once; how many of those the key admits is up to `--key-burst`.
+`--max-frame-bytes` is why the first 64 frames in the send chan have a
+bound of their own: with events of 1 MiB they could otherwise hold 64 MiB
+for one conn. Nothing the default limits allow can reach that bound, so it
+changes nothing for a server that does not raise them.
+
 Soft vs hard:
 
 - *Soft* (returns an error frame, conn stays open):
@@ -945,12 +963,11 @@ Soft vs hard:
   close frame; 1006), protocol error (1002, sent by the library),
   drain (1001).
 
-Store, registry, and fanout selection plus the per-IP cap and the rate
-per client address are runtime-configurable (`--store`, `--registry`,
-`--fanout`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
-`WIREFAN_KEY_IP_BURST`). Everything else in the table is a compile-time
-value, most of them in `internal/conn/conn.go` (§14, Not in 1.0).
-PROTOCOL.md §9 is the client-facing list of these limits.
+The limits that name a flag or a variable are set at startup, and so is
+the choice of store, registry and fanout. Everything else in the table is
+a compile-time value, most of them in `internal/conn/conn.go`.
+PROTOCOL.md §9 is the client-facing list of these limits, and DEPLOY.md
+("Tuning limits") says what raising one costs.
 
 ---
 
@@ -1159,9 +1176,10 @@ candidate for a 1.x minor rather than a 2.0 change:
 - **Resource-limit flags.** The spec made the limits
   flag-configurable (`--max-channels-per-conn`,
   `--max-subscribers-per-channel`, `--max-frame-bytes`, the per-key
-  publish rate). In 1.0 they are compile-time values (§10); only the
-  per-IP cap has an override. New flags would default to today's
-  values.
+  publish rate). In 1.0 they are compile-time values; only the
+  per-IP cap has an override. Later releases have a flag for each of
+  them, and for the publish rate per connection. Every one defaults to
+  the 1.0 value (§10).
 - **Spec metric labels.** `wirefan_upgrade_rejected_total` has no
   `bad_origin` reason, and `wirefan_messages_dropped_total` has no
   `rate_limit` or `oversize` reason (§11). Later releases count the last

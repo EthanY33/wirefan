@@ -53,6 +53,13 @@ exactly what that covers.
   that goes over gets `RATE_LIMITED`, and everyone else on the key is not
   affected. Off unless you set the rate. Before turning it on, read the notes
   in `deploy/.env.example`: `WIREFAN_TRUSTED_PROXIES` has to be right.
+- Seven flags set limits that used to be built in: `--key-rate` and
+  `--key-burst` for one API key, `--conn-publish-rate` and
+  `--conn-publish-burst` for one connection, `--max-channels-per-conn`,
+  `--max-subscribers-per-channel` and `--max-frame-bytes`. Each defaults to
+  the value it always had. A value outside its range is an error at startup
+  that names the flag and the range. "Tuning limits" in section 10 of
+  `docs/DEPLOY.md` says what raising each one costs.
 - The metric `wirefan_rate_limited_total` counts the requests that a rate
   limit refused, by whose limit it was (`scope`: `conn`, `key_ip` or `key`)
   and by kind (`op`: `publish` or `control`).

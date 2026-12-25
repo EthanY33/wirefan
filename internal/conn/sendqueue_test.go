@@ -5,10 +5,9 @@ import (
 	"testing"
 )
 
-// keyBurst is the largest burst the rate limiters admit: the per-key bucket
-// (ratelimit.New(100, 200, ...) in cmd/wirefan/main.go: run), which every
-// conn on a key draws on. This package cannot import that value.
-const keyBurst = 200
+// keyBurst is the largest burst the rate limiters admit by default: the per-key
+// bucket, which every conn on a key draws on.
+const keyBurst = defaultKeyBurst
 
 // maxFrame is the inbound message cap set in readPump, which is also about
 // the size of the largest event a conn can be sent.

@@ -292,7 +292,9 @@ A server that is already set up keeps its old unit, because `deploy.sh`
 (step 7) replaces only the binary. To get the new one, copy the current
 `deploy/` directory to the server and run
 `sudo ./provision.sh --domain wirefan.example.com` in it again. That keeps
-the installed binary and saves the old unit as `wirefan.service.bak`.
+the installed binary and saves the old unit as `wirefan.service.bak`. Changes
+you made to the unit itself, such as flags for limits (step 10) or another
+`--admin-addr` (step 9), have to be made again.
 
 The filter makes any other system call fail with `operation not permitted`.
 If that error turns up in the log, turn the filter off with
@@ -410,6 +412,10 @@ the upgrade migrated the database schema (needs
 sudo sqlite3 /var/lib/wirefan/wirefan.db 'PRAGMA user_version'
 sudo sqlite3 /var/lib/wirefan/wirefan.db.prev 'PRAGMA user_version'
 ```
+
+In both cases below, first take out of the unit any flag from step 10 that
+the older version does not have, because it would not start with it, and run
+`sudo systemctl daemon-reload`.
 
 **Same number:** the schema did not change and swapping the binary back
 is enough. API keys minted since the upgrade are kept:
@@ -562,7 +568,8 @@ client:
   that have ended, each counted once, by what ended it:
   - `client`: the client closed it, its TCP connection broke, or it broke
     the WebSocket protocol (`1002`).
-  - `message_too_big`: it sent a message over 64 KiB (`1009`).
+  - `message_too_big`: it sent a message over the size limit (`1009`),
+    which is 64 KiB unless you set `--max-frame-bytes`.
   - `slow_consumer`: its send buffer was full (`1008`).
   - `key_revoked`: its API key was revoked (`1008`).
   - `shutdown`: the server was stopping (`1001`). A scrape rarely shows
@@ -670,6 +677,64 @@ Every other startup error (an unreadable state dir, a database from a
 newer wirefan) produces the same `ERROR fatal err=...` shape. During
 graceful shutdown `/v1/health` flips to `503` with body `draining` so
 load balancers can drain; steady state is `200` `ok`.
+
+### Tuning limits
+
+The limits on what one client or one API key may do have flags. The
+defaults fit an app whose browsers publish for themselves. The usual reason
+to raise one is a backend that publishes for everybody over a single
+connection: it gets `RATE_LIMITED_CONN` above 50 messages a second until you
+raise `--conn-publish-rate`, and then `RATE_LIMITED` above 100 until you
+raise `--key-rate` too. `WIREFAN_KEY_IP_RATE`, if you set it, has to be as
+high as well, because it applies to every API key.
+
+| Flag | Default | Accepts | What it limits |
+| --- | --- | --- | --- |
+| `--key-rate` | 100 | 1 to 1000000 | Publishes, subscribes and unsubscribes per second for one API key, all its connections together. |
+| `--key-burst` | 200 | 1 to 4096 | How many of those may come at once. |
+| `--conn-publish-rate` | 50 | 1 to 1000000 | Publishes per second for one connection. |
+| `--conn-publish-burst` | 100 | 1 to 4096 | How many of those may come at once. |
+| `--max-channels-per-conn` | 64 | 1 to 4096 | Channels one connection may be subscribed to. |
+| `--max-subscribers-per-channel` | 10000 | 1 to 1000000 | Connections that may be subscribed to one channel. |
+| `--max-frame-bytes` | 65536 | 1024 to 1048576 | Size in bytes of one message from a client. |
+
+Add the ones you need to the end of the `ExecStart` command in
+`/etc/systemd/system/wirefan.service`, for example:
+
+```
+    --db-path=/var/lib/wirefan/wirefan.db \
+    --conn-publish-rate=500 --key-rate=500 --key-burst=1000
+```
+
+Then run `sudo systemctl daemon-reload && sudo systemctl restart wirefan`.
+wirefan does not start with a value outside the range, and the error names
+the flag and the range. A `provision.sh` re-run rewrites the unit, so add
+the flags again afterwards.
+
+What raising one costs:
+
+- **Any rate.** Every subscriber has to keep up with what is published. On a
+  small server or a slow link, more of them will be disconnected.
+  `wirefan_conn_closed_total{reason="slow_consumer"}` (section 9) shows it.
+- **`--key-burst`, or `--conn-publish-burst` and `--max-channels-per-conn`
+  together.** The send buffer of each connection grows with the larger of the
+  two, so that a burst does not disconnect clients that are reading and every
+  request gets its answer. Every request above 200 costs 24 bytes per open
+  connection, used or not: about 100 KB for each connection at 4096. The
+  buffer still takes no more than 1 MiB once 64 messages are waiting.
+- **`--max-channels-per-conn` above `--key-burst`.** A client that
+  reconnects and rejoins all of its channels at once gets `RATE_LIMITED` for
+  some of them. `@wirefan/client` tries those again; another client has to do
+  so itself. `WIREFAN_KEY_IP_BURST`, if you set it, has the same effect when
+  it is lower than the number of channels.
+- **`--max-subscribers-per-channel`.** More than 10000 is untested.
+- **`--max-frame-bytes`.** Slow readers are easier to disconnect. About
+  4 MiB can wait for one connection, which is 64 messages of 64 KiB but only
+  four of 1 MiB, and a message that cannot be written within 10 seconds ends
+  the connection. For a message of 1 MiB a client has to read at least about
+  100 KB per second, and twice that if it sends pings of its own, which
+  browsers do not: the answer to one waits behind the message for at most 5
+  seconds.
 
 ---
 
