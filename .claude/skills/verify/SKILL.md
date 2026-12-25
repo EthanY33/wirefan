@@ -53,7 +53,7 @@ const sign = async ({ socketId, channel }) =>
   (await (await api("POST", "18080/v1/auth/sign", `${id}:${secret}`, { socket_id: socketId, channel })).json()).token;
 const b = new WirefanClient({ url: "ws://127.0.0.1:18080", key: id, authorize: sign });
 b.on("error", (e) => console.log("B error", e.message));
-for (const name of ["disconnected", "reconnecting", "resubscribed"]) b.on(name, (e) => console.log("B", name, e));
+for (const name of ["disconnected", "reconnecting", "resubscribed", "closed"]) b.on(name, (e) => console.log("B", name, e));
 await b.connect();
 for (const channel of ["news", "private-room"]) await b.subscribe(channel, (e) => console.log("B got", e.channel, e.data));
 
@@ -75,7 +75,7 @@ JS
 node --input-type=module < /tmp/wirefan-verify/talk.mjs
 ```
 
-A and B both get both `hello` messages, and only B gets `members only`. Then A gets `AUTH_FAILED` and `NOT_SUBSCRIBED`, and revoking the key prints 204 and closes both with 1008 `key revoked`.
+A and B both get both `hello` messages, and only B gets `members only`. Then A gets `AUTH_FAILED` and `NOT_SUBSCRIBED`, and revoking the key prints 204 and closes both with 1008 `key revoked`. B does not dial again: it prints `closed` with reason `key-revoked`.
 
 ## Go through the part you changed
 
@@ -129,6 +129,9 @@ await two.screenshot({ path: "/tmp/wirefan-verify/page.png" });
 const stranger = await visit("nope");
 await stranger.waitForSelector("#status[data-state=error]");
 console.log("wrong key:", await stranger.$eval("#overlayTitle", (e) => e.innerText));
+await fetch(`http://127.0.0.1:16060/v1/keys/${id}`, { method: "DELETE", headers });
+await one.waitForSelector("#status[data-state=error]", { timeout: 5000 });
+console.log("revoked key:", await one.$eval("#overlayTitle", (e) => e.innerText));
 console.log("page errors:", errors);
 await browser.close();
 process.exit(errors.length ? 1 : 0);
@@ -136,7 +139,7 @@ JS
 node /tmp/wirefan-verify/page.mjs; echo "exit $?"
 ```
 
-Visitor two gets visitor one's pulse, the wrong key is turned away, and there are no page errors. Open `page.png` and look at it. The fonts come from Google, so a session that can't reach them shows a fallback.
+Visitor two gets visitor one's pulse, the wrong key is turned away, the open page says its key is no longer valid once it is revoked, and there are no page errors. Open `page.png` and look at it. The fonts come from Google, so a session that can't reach them shows a fallback.
 
 **Deploy scripts** (`deploy/`): they change a real server, so don't run them here. Run `bash -n` on the file and say in the PR that it hasn't been run.
 

@@ -24,7 +24,7 @@ import (
 
 func TestCreateAndListKeys(t *testing.T) {
 	s := store.NewMemory()
-	rest := NewRestHandler(s, "admin-tok", "test-signing-secret", hub.New())
+	rest := NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "test-signing-secret", Hub: hub.New()})
 	mux := http.NewServeMux()
 	rest.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -62,7 +62,7 @@ func TestRevokeKey(t *testing.T) {
 	s := store.NewMemory()
 	secret, _ := auth.GenerateSecret()
 	k, _ := s.CreateKey(context.Background(), "app", auth.HashSecret(secret))
-	rest := NewRestHandler(s, "admin-tok", "test-signing-secret", hub.New())
+	rest := NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "test-signing-secret", Hub: hub.New()})
 	mux := http.NewServeMux()
 	rest.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -104,7 +104,7 @@ func TestRevokeKeyClosesLiveConns(t *testing.T) {
 	h := hub.New()
 
 	mux := http.NewServeMux()
-	NewRestHandler(s, "admin-tok", "test-signing-secret", h).Register(mux)
+	NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "test-signing-secret", Hub: h}).Register(mux)
 	mux.Handle("/v1/connect", NewUpgradeHandler(UpgradeDeps{
 		Store:          s,
 		AllowedOrigins: []string{"*"},
@@ -177,7 +177,7 @@ func TestListKeysOmitsSecretHash(t *testing.T) {
 	s := store.NewMemory()
 	secret, _ := auth.GenerateSecret()
 	_, _ = s.CreateKey(context.Background(), "app", auth.HashSecret(secret))
-	rest := NewRestHandler(s, "admin-tok", "test-signing-secret", hub.New())
+	rest := NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "test-signing-secret", Hub: hub.New()})
 	mux := http.NewServeMux()
 	rest.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -200,7 +200,7 @@ func TestListKeysOmitsSecretHash(t *testing.T) {
 
 func TestRequiresAdminBearer(t *testing.T) {
 	s := store.NewMemory()
-	rest := NewRestHandler(s, "tok", "test-signing-secret", hub.New())
+	rest := NewRestHandler(RestDeps{Store: s, AdminToken: "tok", SigningSecret: "test-signing-secret", Hub: hub.New()})
 	mux := http.NewServeMux()
 	rest.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -216,7 +216,7 @@ func TestAuthSign(t *testing.T) {
 	s := store.NewMemory()
 	secret, _ := auth.GenerateSecret()
 	k, _ := s.CreateKey(context.Background(), "app", auth.HashSecret(secret))
-	rest := NewRestHandler(s, "admin-tok", "server-signing-secret", hub.New())
+	rest := NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "server-signing-secret", Hub: hub.New()})
 	mux := http.NewServeMux()
 	rest.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -250,7 +250,7 @@ func postSign(t *testing.T, socketID, channel string) (int, string) {
 	s := store.NewMemory()
 	secret, _ := auth.GenerateSecret()
 	k, _ := s.CreateKey(context.Background(), "app", auth.HashSecret(secret))
-	rest := NewRestHandler(s, "admin-tok", "server-signing-secret", hub.New())
+	rest := NewRestHandler(RestDeps{Store: s, AdminToken: "admin-tok", SigningSecret: "server-signing-secret", Hub: hub.New()})
 	mux := http.NewServeMux()
 	rest.Register(mux)
 	srv := httptest.NewServer(mux)

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,7 +19,7 @@ func TestSnapshotBasicTracksCollectors(t *testing.T) {
 	Connections.Inc()
 	Published.Inc()
 	Dropped.WithLabelValues("slow_consumer").Inc()
-	Dropped.WithLabelValues("closed").Inc()
+	Dropped.WithLabelValues("drop_oldest").Inc()
 
 	after := SnapshotBasic()
 	if got := after["connections"] - before["connections"]; got != 2 {
@@ -89,10 +90,6 @@ func TestChannelSourceBacksGaugeAndSnapshot(t *testing.T) {
 // wirefan_channels_total did before the rename.
 func TestExpositionNamesAndHelp(t *testing.T) {
 	Register()
-	// A Vec exposes no family until at least one label combination exists.
-	Dropped.WithLabelValues("slow_consumer")
-	UpgradeRej.WithLabelValues("bad_key")
-
 	fams, err := prometheus.DefaultGatherer.Gather()
 	if err != nil {
 		t.Fatalf("Gather: %v", err)
@@ -112,6 +109,8 @@ func TestExpositionNamesAndHelp(t *testing.T) {
 		"wirefan_broadcast_latency_seconds": dto.MetricType_HISTOGRAM,
 		"wirefan_upgrade_rejected_total":    dto.MetricType_COUNTER,
 		"wirefan_auth_failures_total":       dto.MetricType_COUNTER,
+		"wirefan_rate_limited_total":        dto.MetricType_COUNTER,
+		"wirefan_conn_closed_total":         dto.MetricType_COUNTER,
 	}
 	for name, typ := range want {
 		f, ok := got[name]
@@ -132,6 +131,57 @@ func TestExpositionNamesAndHelp(t *testing.T) {
 		}
 		if strings.HasSuffix(name, "_total") && f.GetType() != dto.MetricType_COUNTER {
 			t.Errorf("family %s is a %v but carries the counter-only _total suffix", name, f.GetType())
+		}
+	}
+}
+
+// TestSeriesExposedBeforeFirstEvent pins the label values of the counters that
+// expose every series from the start. A series that first shows up with its
+// first event is already at 1 by then, so rate() over it misses that event.
+func TestSeriesExposedBeforeFirstEvent(t *testing.T) {
+	// The collectors are shared with the other tests, which create series of their
+	// own. Without those, and in an empty registry, this is what startup exposes.
+	for _, vec := range []*prometheus.CounterVec{RateLimited, ConnClosed, UpgradeRej, Dropped} {
+		vec.Reset()
+	}
+	reg, old := prometheus.NewRegistry(), prometheus.DefaultRegisterer
+	prometheus.DefaultRegisterer = reg
+	defer func() { prometheus.DefaultRegisterer = old }()
+	realRegister()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	got := map[string][]string{}
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			var labels []string
+			for _, l := range m.GetLabel() {
+				labels = append(labels, l.GetName()+"="+l.GetValue())
+			}
+			got[f.GetName()] = append(got[f.GetName()], strings.Join(labels, ","))
+		}
+	}
+
+	for name, want := range map[string][]string{
+		"wirefan_rate_limited_total": {
+			"op=control,scope=conn", "op=control,scope=key", "op=control,scope=key_ip",
+			"op=publish,scope=conn", "op=publish,scope=key", "op=publish,scope=key_ip",
+		},
+		"wirefan_conn_closed_total": {
+			"reason=client", "reason=key_revoked", "reason=liveness", "reason=message_too_big",
+			"reason=shutdown", "reason=slow_consumer", "reason=write_timeout",
+		},
+		"wirefan_upgrade_rejected_total": {
+			"reason=bad_key", "reason=draining", "reason=phantom_cap", "reason=store_error",
+		},
+		"wirefan_messages_dropped_total": {
+			"reason=drop_newest", "reason=drop_oldest", "reason=slow_consumer",
+		},
+	} {
+		slices.Sort(got[name])
+		if !slices.Equal(got[name], want) {
+			t.Errorf("%s has series %q, want %q", name, got[name], want)
 		}
 	}
 }

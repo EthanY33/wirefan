@@ -18,8 +18,8 @@ var ErrChannelDeleted = errors.New("channel deleted")
 
 // Subscribe adds s to c. Returns ErrTooManySubs if the channel already has max
 // subscribers, or ErrChannelDeleted if the channel was swept between lookup
-// and this call. The caller-supplied max enforces the per-channel cap (spec:
-// 10000, hardcoded at call sites until flag wiring lands).
+// and this call. The caller-supplied max enforces the per-channel cap (10000,
+// unless --max-subscribers-per-channel says otherwise).
 func Subscribe(c *registry.Channel, s registry.Subscriber, max int) error {
 	c.SubsMu.Lock()
 	defer c.SubsMu.Unlock()

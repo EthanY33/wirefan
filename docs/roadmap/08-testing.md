@@ -1,106 +1,194 @@
 # 08. Testing
 
-Epic label: `epic:testing`. Tracking issue: [#102](https://github.com/EthanY33/wirefan/issues/102). Milestones: v1.1, v1.2, v1.3. Estimate: 45 h.
+Epic label: `epic:testing`. Estimate: 45 h, of which 24 h shipped in v1.1
+and 21 h are not scheduled.
 
 ## Goal
 
-Find the bugs the hand-picked test suite cannot: inputs nobody thought of,
-platform differences, timing flakes, slow leaks, and regressions in the demo
-page. Make coverage and lint findings visible in CI.
+Find the bugs the hand-picked test suite cannot, and make what CI finds
+visible:
+
+1. Inputs nobody thought of (fuzzing), platform differences, and regressions
+   in the load generator and the demo page. Shipped in v1.1.
+2. Timing flakes and slow leaks. Not scheduled.
+3. Coverage and lint findings in CI. Not scheduled.
 
 ## Current state
 
-* **No fuzzing.** No `func Fuzz` exists in any `_test.go`. The
-  attacker-facing parser is `Conn.handle` in `internal/conn/handler.go`
-  (lines 104-130): `utf8.Valid`, `json.Unmarshal` into `incoming` (with a
-  `json.RawMessage` data field), `ValidateChannelName` (lines 26-41), then
-  dispatch. `marshalFrame` (lines 288-294) re-embeds client JSON in frames
-  relayed to every subscriber. `auth.VerifyTokenAgainst`
-  (`internal/auth/token.go`, lines 92-120) parses attacker strings with
-  `SplitN`, `ParseInt`, base64 and a jti check; `macPayload` (lines 67-76)
-  carries a length-prefix fix for a delimiter-confusion forgery
-  (`S|private-victim`). `token_test.go` (164 lines) and `handler_test.go`
-  (698 lines) test named cases only.
-* **Sharded shutdown is untested end to end.** All tests in
-  `internal/server/shutdown_test.go` use `fanout.NewPerConn()` (lines 40,
-  126, 188, 290); only `leak_test.go` uses `NewShardedPool(4)`.
-  `Server.Shutdown` (`internal/server/server.go`, lines 175-189) documents
-  that the pool must close after `Drain`, which no test checks.
+* **Fuzzing.** `FuzzHandle` in `internal/conn` covers what a client can send
+  on a WebSocket, and `FuzzVerifyToken` in `internal/auth` covers subscribe
+  tokens. Their seeds run with every `go test`, and
+  `.github/workflows/fuzz.yml` searches for more.
+* **Sharded shutdown.** `TestRunBootsWithShardedSelections` in `cmd/wirefan`
+  starts and stops a whole server on the sharded fanout. The tests in
+  `internal/server/shutdown_test.go` use `fanout.NewPerConn()` only.
+  `Server.Shutdown` (`internal/server/server.go`) says that the pool must
+  close after `Drain`, which no test checks.
 * **Lint.** No `.golangci.yml`; CI runs golangci-lint v2.11.4 with the
   default linter set, and `make lint` is a bare `golangci-lint run`.
 * **Coverage and flakes.** No coverage step in CI (`docs/DESIGN.md` 14 "Not
-  in 1.0" notes the spec's 70 percent gate is not enforced). The suite has
-  25 `time.Sleep` calls and no `t.Parallel`. The 65 s
-  `TestKeepaliveIdleReaderOutlivesOldCutoff`
-  (`internal/conn/pumps_test.go`, lines 107-115) runs in every CI run
-  because CI does not pass `-short`. `shutdown_test.go` (lines 72-74) uses a
-  100 ms settle sleep. Per-package coverage has not been measured.
-* **Platforms.** `ci.yml` runs build and `go test -race` on `ubuntu-latest`
-  only; `release.yml` (line 42) runs an arm64 race pass only at tag time.
-  `CONTRIBUTING.md` (line 20) documents Windows builds with MinGW.
-* **Load generator is untested.** `cmd/loadtest` has no tests; CI only
-  compiles it. Its exit codes 2 to 7 (`main.go` lines 261-276) and the
-  cross-checks in `scripts/bench.sh` never run in CI. There is no
-  shellcheck step.
-* **Demo page is untested.** `web/client.js` (1,516 lines: publish budget at
-  lines 37-38, `diagnoseFirstFailure` at 531-551, `BC_NAME` tab coordination
-  at 53), `web/diagram.js` and `web/index.html` have no automated tests; CI
-  only diffs the vendored client file.
-* **No soak.** Leak coverage is the 1,000-connection churn test in
-  `internal/server/leak_test.go`. Nothing runs for hours or watches heap,
-  file descriptors, `Hub.closedKeys` (never pruned, `hub.go` lines 27-30),
-  ratelimit entries, `auth.ReplayCache` or the registry over time.
+  in 1.0" notes the spec's 70 percent gate is not enforced), and no job that
+  repeats the tests. The 65 s `TestKeepaliveIdleReaderOutlivesOldCutoff`
+  (`internal/conn/pumps_test.go`) runs in every CI run on Linux. Per-package
+  coverage has not been measured.
+* **Platforms.** CI builds and race-tests on Ubuntu 24.04, amd64 and arm64,
+  and on Windows. macOS is not tested, and `CONTRIBUTING.md` says so.
+* **Load generator.** `cmd/loadtest/main_test.go` checks its exit statuses,
+  except 4 (nothing was sent), and its `SUMMARY` line. `scripts/bench.sh`
+  does not run in CI.
+* **Demo page.** `clients/js/test/demo-page.test.ts` opens it in Chrome on
+  every pull request.
+* **No soak.** Leak coverage is the two goroutine tests in
+  `internal/server/leak_test.go`: 1,000 connections that come and go, on both
+  fanouts, and connections closed by a revoke and by `Drain`. Nothing runs
+  for hours or watches heap and file descriptors over time.
 
-## Proposed design
+## Shipped in v1.1
 
-### Fuzzing (v1.1)
+### Fuzzing
 
-`internal/conn/handler_fuzz_test.go`:
+[#54](https://github.com/EthanY33/wirefan/issues/54) and
+[#55](https://github.com/EthanY33/wirefan/issues/55). `FuzzHandle` passes any
+bytes to `Conn.handle`, for a key with full access and for one that may only
+listen, and checks every frame that comes out against `docs/PROTOCOL.md`.
+`FuzzVerifyToken` lets only the one valid token pass, and only once. Built
+differently from the plan, or settled while building:
 
-* `FuzzHandle`: a `Conn` built from the `handler_test.go` fixtures (memory
-  registry, `PolicyDropNewest`, buffered send channel). Arbitrary bytes into
-  `c.handle`; assert no panic and that every frame drained from `c.send` is
-  `utf8.Valid` and `json.Valid`.
-* `FuzzValidateChannelName`: accepted names are 1 to 128 bytes with no rune
-  below 0x20 and no 0x7f, and acceptance equals that predicate.
-* `FuzzMarshalFrame`: for any `json.Valid` data, the output unmarshals and
-  its `data` equals the compacted input.
+* `FuzzValidateChannelName` and `FuzzMarshalFrame` were dropped, because
+  `FuzzHandle` checks both through real frames. `FuzzMacPayloadInjective` was
+  dropped, because the length prefixes already make the MAC input unambiguous
+  and `TestMACPayloadUnambiguous` covers the known cases.
+* `TestTokenRejectsChangedByte` changes every byte of 20 tokens to every byte
+  that might still pass there, instead of sampling 10 000 tokens. It found
+  that three other characters passed as the last one of the signature. The
+  server now refuses them. Every token it issues still works, also with a
+  line break behind it.
+* `TestReplayCacheOneWinner` uses one token from 64 goroutines at the same
+  moment, and exactly one may pass.
+* The seeds are in the code and not under `testdata/fuzz`. An input that
+  fails is committed there together with its fix (`CONTRIBUTING.md`).
+* The workflow runs each target for 60 s on pull requests that touch
+  `internal/conn`, `internal/auth`, `go.mod` or the workflow, and on demand.
+  It has no schedule, because this code only changes through pull requests.
+  It is not required: a random find should be seen, but should not block a
+  merge that has nothing to do with it.
+* `FuzzHandle` builds its `Conn` by hand. A change that makes `handle` need
+  another field, or send another kind of frame, has to extend it.
 
-`internal/auth/token_fuzz_test.go`:
+### Load generator in CI
 
-* `FuzzVerifyToken`: arbitrary token, socket id and channel return nil or an
-  error from the defined set, never a panic.
-* Property test: `SignToken` then `VerifyToken` succeeds for the same
-  arguments and fails when the socket id, the channel or any single byte of
-  the token changes (10 000 random tokens).
-* `FuzzMacPayloadInjective`: distinct tuples produce distinct MAC inputs,
-  including fields containing `|` and `:`.
-* `ReplayCache`: 64 goroutines record the same jti under `-race`; exactly
-  one succeeds.
+[#59](https://github.com/EthanY33/wirefan/issues/59).
+`cmd/loadtest/main_test.go` starts the load generator as a program of its own
+against a real upgrade handler, and checks exit status and `SUMMARY`. Built
+differently from the plan:
 
-Seed corpora under `testdata/fuzz` include the existing named cases and the
-`S|private-victim` case. A scheduled workflow fuzzes each target for 30 s.
+* It is a Go test and not `scripts/smoke-loadtest.sh`. It runs with
+  `go test ./...`, on Windows too, and needs no job of its own.
+* A pool that holds only a bad key exits with 2, because no connection at all
+  is checked first. Status 3 needs a pool that mixes good and bad keys, or a
+  subscribe that fails. This plan had that wrong.
+* `bench.sh` itself still does not run in CI. It needs Docker and measures
+  for minutes.
 
-### Shutdown race tests (v1.1)
+`shellcheck` runs in the `check-script` job on the scripts under `scripts/`
+and `deploy/`.
+
+### Platform matrix
+
+[#76](https://github.com/EthanY33/wirefan/issues/76). The `build` job is a
+matrix over `ubuntu-24.04`, `ubuntu-24.04-arm` and `windows-latest`, each
+with `go build` and `go test -race`. The required `check` job passes only if
+all three do.
+
+* `-short` is set on Windows only, which leaves out the 65 s test there.
+  Lint and the `go mod tidy` check run on one leg, because a Windows checkout
+  has other line endings.
+* macOS was left out. It is neither shipped nor documented as supported.
+* `release.yml` builds on the same two Ubuntu runners and runs no tests of
+  its own, because it calls `ci.yml` for the tagged commit first.
+
+### Demo browser test
+
+[#70](https://github.com/EthanY33/wirefan/issues/70).
+`clients/js/test/demo-page.test.ts` starts the real binary and opens the page
+in Chrome, one browser context per visitor. It covers the scenarios of the
+plan (connect, a pulse from one visitor to another, the limit of four a
+second, a revoked key, recovery after a restart), and the reasons why the
+server can refuse the page. Built differently from the plan:
+
+* It is part of the client's tests, not a project under `web/test`. It drives
+  the installed Chrome through `playwright-core`, so no browser is downloaded
+  or cached.
+* It runs in the `client-js` job and has blocked merges from the start. A
+  check that cannot fail the build tends to be ignored.
+* `scripts/check.sh` leaves it to CI. `CONTRIBUTING.md` has the command to
+  run it after a change to `web/` or `clients/js/src`.
+
+## Not scheduled
+
+The issues of these four items are closed. Their design is kept here in full,
+together with what turned up after it was written.
+
+### Shutdown race tests
+
+Not scheduled ([#56](https://github.com/EthanY33/wirefan/issues/56), 4 h),
+because no bug is known and the risky parts have direct tests.
+`internal/fanout/sharded_test.go` closes the pool while broadcasts run,
+`internal/hub/hub_test.go` covers connections that are refused during
+shutdown and after a revoke, and `internal/server/leak_test.go` covers
+`CloseKey` and `Drain`. What is left would stress an opt-in fanout during
+shutdown, when every client is being disconnected anyway.
 
 Shutdown tests parameterized over both fanouts: continuous publishes from N
 clients while `Server.Shutdown` runs; assert every counted, delivered event
-reached each still-connected subscriber or that subscriber was closed with
-1001, no goroutines remain (reusing `settledGoroutines`), and no
-send-on-closed-channel under `-race`. `hub_stress_test.go`: 200 goroutines
-doing `Add`/`Remove` while `Drain` and `CloseKey` run; `Len()` is 0
-afterwards and `Add` after drain always returns the drain close. The test is
-verified to fail when `fan.Close` is moved before `Drain`.
+(`wirefan_messages_published_total`) reached each still-connected subscriber
+or that subscriber was closed with 1001, no goroutines remain (reusing
+`settledGoroutines`), and no send-on-closed-channel under `-race`, in 50
+consecutive runs. `hub_stress_test.go`: 200 goroutines doing `Add`/`Remove`
+while `Drain` and `CloseKey` run; `Len()` is 0 afterwards and `Add` after
+drain always returns the drain close. The test is verified to fail when
+`fan.Close` is moved before `Drain`.
 
-### Lint config (v1.1)
+What to know before building it:
+
+* There is still no automatic check that the pool closes only after every
+  connection is gone. That order was wrong once and was fixed by hand in
+  commit `b912cb5`.
+* The planned assertion would not catch it reliably. During a shutdown every
+  subscriber is closed with 1001, and that already satisfies it.
+* A small test would: a fake `Fanout` whose `Close` fails the test unless
+  `hub.Len()` is 0. Take this one first.
+
+### Lint config
+
+Not scheduled ([#57](https://github.com/EthanY33/wirefan/issues/57), 4 h),
+because it names no bug, and most of the work would be written exceptions. CI
+already runs golangci-lint with its default set, and govulncheck.
 
 `.golangci.yml` (v2 format) enabling `gosec`, `errorlint`, `bodyclose`,
 `noctx`, `contextcheck`, `copyloopvar`, `prealloc`, `unparam`, `misspell`
 and `nolintlint`, with a written reason for each exclusion. Real findings
-are fixed in small, separate commits; intentional ones get `//nolint:<linter>
-// reason`.
+are fixed in small, separate commits and listed in the pull request;
+intentional ones get `//nolint:<linter> // reason`. `make lint` and CI use
+the same config, the version stays pinned, and `CONTRIBUTING.md` mentions the
+file.
 
-### Coverage and flake detection (v1.1)
+What to know before building it:
+
+* A search by hand found no loose error comparison, no weak randomness and no
+  open file permissions in the code that ships. The linters themselves were
+  not run, and they can see what a text search cannot.
+* Two patterns they will report are deliberate. `marshalFrame` ignores the
+  encoder's error, because it writes to memory and the data was already
+  parsed as JSON. Database calls without a context are only in the migration
+  at startup (`internal/store/migrate.go`).
+
+### Coverage and flake detection
+
+Not scheduled ([#58](https://github.com/EthanY33/wirefan/issues/58), 5 h),
+because the flaky tests that turned up were fixed directly (commits
+`29db824`, `94ae770`, `77e6866` and `879d43c`). They failed only on busy
+machines, so a nightly run could easily have missed them.
 
 1. Measure: `go test -race -coverprofile=cover.out ./...`, per-package
    numbers recorded in the PR.
@@ -109,52 +197,46 @@ are fixed in small, separate commits; intentional ones get `//nolint:<linter>
    `internal/server`, `internal/hub`, `internal/fanout`, `internal/auth` and
    `internal/store`. Floors only move up.
 3. Nightly: `go test -race -shuffle=on -count=20 -short ./...`, opening an
-   issue on failure. The 65 s keepalive test moves to the nightly job.
+   issue on failure.
 4. Fix flakes the nightly run finds with a polling helper
-   (`eventually(t, cond, timeout)`), not longer sleeps.
+   (`eventually(t, cond, timeout)`), not longer sleeps. Fixed settle sleeps,
+   such as those of 100 ms in `internal/server/shutdown_test.go`, are the
+   first candidates.
 
-### Load generator in CI (v1.1)
+What to know before building it:
 
-`scripts/smoke-loadtest.sh`, shared with `bench.sh`: boot `wirefan` with
-`WIREFAN_ADMIN_TOKEN` in the environment, `--store=memory`, and `--listen`
-and `--admin-addr` on free ports; mint keys with `POST /v1/keys`; run
-`loadtest --conns=50 --dur=5s --rampup=1s`; assert exit 0 and the `SUMMARY`
-fields (`dial_failed=0`, `sent>0`, `recv>0`). A negative case with a bad key
-asserts exit code 3. `shellcheck` runs on `scripts/*.sh` and
-`deploy/**/*.sh`.
+* The 65 s keepalive test stays in pull request CI. An earlier version of
+  step 3 moved it to the nightly job. That would weaken a check that
+  `scripts/check.sh` leaves to CI on purpose.
+* `docs/DESIGN.md` 14 records that coverage is not enforced, and changes with
+  step 2.
 
-### Platform matrix (v1.2)
+### Soak
 
-The build job becomes a matrix over `ubuntu-latest`, `ubuntu-24.04-arm`,
-`macos-latest` and `windows-latest` (cgo through the preinstalled MinGW on
-Windows; `-race` where supported; `-short` on macOS and Windows if needed).
-Lint, vuln and client jobs stay on Ubuntu. OS-specific failures are fixed or
-skipped with a `t.Skip` that names the reason. `CONTRIBUTING.md` lists the
-tested platforms.
-
-### Demo browser test (v1.2)
-
-Playwright project under `web/test`, Chromium only, with cached browsers.
-It boots the real binary with `--dev` on a random port and a fresh key, then
-asserts: the page connects; a pulse in one browser context arrives in a
-second; more than four pulses in one second are throttled client-side; a
-revoked key shows the bad-key overlay; killing the server shows the
-reconnecting state and recovery after restart. Traces upload on failure. The
-job starts as non-required and becomes required once the promotion
-criterion in the open questions is met.
-
-### Soak (v1.3)
+Not scheduled ([#94](https://github.com/EthanY33/wirefan/issues/94), 8 h),
+because no leak has been seen, and everything the plan worries about is swept
+or bounded. Used token ids and empty channels are swept every minute, idle
+rate-limit entries go after about an hour, and the counts per client IP go
+with the connection. `Hub.closedKeys` is never pruned, but it gains one small
+entry per revoked key, which only an admin can cause.
 
 Load generator `--churn`: connections dial, subscribe to random channels
 from a large name space (including `private-` channels with signed tokens),
 publish, and disconnect cleanly or abruptly, with periodic key creation and
-revocation through the admin API. `scripts/soak.sh` boots the server,
-samples `/metrics` every 30 s (`go_goroutines`,
-`go_memstats_heap_inuse_bytes`, `process_open_fds`, `wirefan_connections`,
-`wirefan_channels`) to CSV, and asserts a bounded slope after a 5 minute
-warm-up, with the threshold stated in bytes per minute. A nightly workflow
-runs 30 minutes and uploads the CSV; one 4 hour result is recorded in
-`docs/BENCHMARKS.md`.
+revocation through the admin API. `scripts/soak.sh` boots the server (without
+Docker, or in Docker with a memory cap), samples `/metrics` every 30 s
+(`go_goroutines`, `go_memstats_heap_inuse_bytes`, `process_open_fds`,
+`wirefan_connections`, `wirefan_channels`) to CSV, and asserts a bounded slope
+after a 5 minute warm-up, with the threshold stated in bytes per minute. A
+nightly workflow, which can also be started by hand, runs 30 minutes and
+uploads the CSV; one 4 hour result is recorded in `docs/BENCHMARKS.md`.
+
+What to know before building it:
+
+* Nothing measures memory over hours today. A slow leak, or one inside a
+  dependency, would first show on a running server. If memory ever creeps up
+  there, start with this plan.
+* The 4 hour run is wall-clock time and not part of the estimate.
 
 ## Protocol and API changes
 
@@ -162,37 +244,35 @@ None. All changes are tests, CI and tooling.
 
 ## Compatibility impact
 
-None on the binary. CI wall time for PRs must not grow after the 65 s test
-moves to the nightly job; the platform matrix runs in parallel.
+One change to the server came out of the token tests: it refuses a subscribe
+token whose last character was altered. Every token it issues still works, so
+no client notices. The platform matrix runs in parallel and does not add to
+the wall time of a pull request.
 
 ## Task breakdown
 
-| Order | Issue | Milestone | Est. |
-| ----- | ----- | --------- | ---- |
-| 1 | [#57](https://github.com/EthanY33/wirefan/issues/57) | v1.1 | 4 h |
-| 2 | [#54](https://github.com/EthanY33/wirefan/issues/54) | v1.1 | 4 h |
-| 3 | [#55](https://github.com/EthanY33/wirefan/issues/55) | v1.1 | 3 h |
-| 4 | [#56](https://github.com/EthanY33/wirefan/issues/56) | v1.1 | 4 h |
-| 5 | [#58](https://github.com/EthanY33/wirefan/issues/58) | v1.1 | 5 h |
-| 6 | [#59](https://github.com/EthanY33/wirefan/issues/59) | v1.1 | 3 h |
-| 7 | [#76](https://github.com/EthanY33/wirefan/issues/76) | v1.2 | 6 h |
-| 8 | [#70](https://github.com/EthanY33/wirefan/issues/70) | v1.2 | 8 h |
-| 9 | [#94](https://github.com/EthanY33/wirefan/issues/94) | v1.3 | 8 h |
+| Order | Issue | Est. | Status |
+| ----- | ----- | ---- | ------ |
+| 1 | [#57](https://github.com/EthanY33/wirefan/issues/57) Lint config | 4 h | not scheduled |
+| 2 | [#54](https://github.com/EthanY33/wirefan/issues/54) Fuzzing, client messages | 4 h | v1.1 |
+| 3 | [#55](https://github.com/EthanY33/wirefan/issues/55) Fuzzing, tokens | 3 h | v1.1 |
+| 4 | [#56](https://github.com/EthanY33/wirefan/issues/56) Shutdown race tests | 4 h | not scheduled |
+| 5 | [#58](https://github.com/EthanY33/wirefan/issues/58) Coverage and flake detection | 5 h | not scheduled |
+| 6 | [#59](https://github.com/EthanY33/wirefan/issues/59) Load generator in CI | 3 h | v1.1 |
+| 7 | [#76](https://github.com/EthanY33/wirefan/issues/76) Platform matrix | 6 h | v1.1 |
+| 8 | [#70](https://github.com/EthanY33/wirefan/issues/70) Demo browser test | 8 h | v1.1 |
+| 9 | [#94](https://github.com/EthanY33/wirefan/issues/94) Soak | 8 h | not scheduled |
 
 ## Test plan
 
-Each item is itself a test; its acceptance criteria are in its issue. The
-epic is done when CI shows, on every PR: lint with the new config, coverage
-per package against floors, the load generator smoke test, and the platform
-matrix; and nightly: fuzzing, the shuffle/count run and the soak.
+Each item is itself a test. On every pull request CI now runs the load
+generator tests, the demo page in Chrome and the platform matrix, and the
+fuzz targets when the code they cover changes. Lint with the new config,
+coverage per package against floors, the nightly shuffle run and the soak
+would come with the items that are not scheduled.
 
 ## Open questions
 
 * The coverage floors are set from a measurement that has not been taken
   yet (a full `go test -cover ./...` with the cgo SQLite build is slow on
-  Windows). The first PR of the coverage issue records the numbers.
-* Should fuzzing run on every PR for a few seconds per target, or only on
-  the schedule? Proposed: the seed corpus runs on every PR as ordinary tests;
-  generated fuzzing runs only on the schedule.
-* Promote the browser test to required after two weeks green, or after a
-  fixed number of runs? Proposed: 50 consecutive green runs.
+  Windows). The first PR of the coverage item records the numbers.

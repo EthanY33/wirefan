@@ -12,11 +12,16 @@
 //     and dial-failed totals are printed, as are server-sent error frames
 //     bucketed by code (RATE_LIMITED, RATE_LIMITED_CONN, ...). A run where
 //     half the connections silently died is distinguishable from a clean one.
+//   - LATENCY. Every event a conn receives is counted, in a histogram
+//     (hist.go) that a long run cannot overfill. A publish that is overdue
+//     because the one before it blocked is timed from when it was due (see
+//     publishLoop), so a stalled publisher shows up as latency.
 //   - EXIT CODE. Exits nonzero when nothing connected, when any dials failed,
 //     when any established connection (publisher or subscriber) died before
 //     the duration elapsed, when the run produced zero throughput, or when
 //     the server rejected messages. Harness scripts treat nonzero as "do not
-//     publish".
+//     publish". With --publishers=0 the conns only subscribe and idle, so zero
+//     throughput is expected and not a failure.
 //
 // Publisher selection is deterministic (Bresenham over the within-key index)
 // so every key group carries the same publisher fraction; random selection
@@ -50,12 +55,8 @@ var (
 	rate       = flag.Float64("rate", 10, "msg/s per publishing connection")
 	duration   = flag.Duration("dur", 30*time.Second, "test duration")
 	rampUp     = flag.Duration("rampup", 5*time.Second, "ramp up dial spread")
-	publishers = flag.Float64("publishers", 0.5, "fraction of conns that publish (0..1)")
+	publishers = flag.Float64("publishers", 0.5, "fraction of conns that publish (0..1); with 0 they only subscribe and idle")
 )
-
-type sample struct {
-	latencyNs int64
-}
 
 // counters aggregates run-wide tallies. All fields are atomics because every
 // connection goroutine updates them concurrently.
@@ -94,6 +95,12 @@ func (c *counters) countDialErr(err error) {
 func main() {
 	flag.Parse()
 	pool := parseKeyPool()
+	// publishLoop would never wait if the time between publishes were not
+	// positive. A rate over 1e9 rounds it down to 0.
+	interval := time.Duration(float64(time.Second) / *rate)
+	if *rate <= 0 || interval <= 0 {
+		log.Fatalf("--rate has to be above 0 and at most 1e9, got %v", *rate)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -105,16 +112,7 @@ func main() {
 		dialErrKinds: make(map[string]int64),
 	}
 
-	samples := make(chan sample, *conns*16)
-	samplesDone := make(chan []int64, 1)
-	go func() {
-		var lats []int64
-		for s := range samples {
-			lats = append(lats, s.latencyNs)
-		}
-		samplesDone <- lats
-	}()
-
+	lat := new(latencyHist)
 	var wg sync.WaitGroup
 	fmt.Fprintf(os.Stderr, "dialing %d conns over %s rampup, %d channels, %.1f msg/s/conn (%.0f%% publishers), %d-key pool, duration %s\n",
 		*conns, *rampUp, *channels, *rate, *publishers*100, len(pool), *duration)
@@ -143,14 +141,12 @@ func main() {
 		isPublisher := int(float64(seq+1)**publishers) > int(float64(seq)**publishers)
 		chName := fmt.Sprintf("loadtest-%d", i%*channels)
 		connURL := fmt.Sprintf("%s/v1/connect?key=%s", *addr, key)
-		go runConn(runCtx, &wg, connURL, chName, isPublisher, *rate, *duration, ctrs, samples)
+		go runConn(runCtx, &wg, connURL, chName, isPublisher, interval, *duration, ctrs, lat)
 	}
 
 	wg.Wait()
-	close(samples)
-	lats := <-samplesDone
 
-	report(ctrs, lats)
+	report(ctrs, lat)
 }
 
 func parseKeyPool() []string {
@@ -171,7 +167,7 @@ func parseKeyPool() []string {
 	return pool
 }
 
-func report(ctrs *counters, lats []int64) {
+func report(ctrs *counters, lat *latencyHist) {
 	attempted := ctrs.attempted.Load()
 	connected := ctrs.connected.Load()
 	dialFailed := ctrs.dialFailed.Load()
@@ -229,21 +225,12 @@ func report(ctrs *counters, lats []int64) {
 	fmt.Printf("host clock res:   %.1fus (client latencies at/below this are floor-limited)\n", float64(resNs)/1e3)
 
 	var p50us, p99us, p999us, maxus float64
-	if len(lats) > 0 {
-		sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
-		p := func(q float64) float64 {
-			idx := int(float64(len(lats))*q + 0.5)
-			if idx >= len(lats) {
-				idx = len(lats) - 1
-			}
-			if idx < 0 {
-				idx = 0
-			}
-			return float64(lats[idx]) / 1e3 // ns -> us
-		}
-		p50us, p99us, p999us = p(0.50), p(0.99), p(0.999)
-		maxus = float64(lats[len(lats)-1]) / 1e3
-		fmt.Printf("samples:          %d\n", len(lats))
+	samples := lat.count()
+	if samples > 0 {
+		us := func(ns int64) float64 { return float64(ns) / 1e3 }
+		p50us, p99us, p999us = us(lat.quantile(0.50)), us(lat.quantile(0.99)), us(lat.quantile(0.999))
+		maxus = us(lat.max.Load())
+		fmt.Printf("samples:          %d\n", samples)
 		fmt.Printf("latency p50:      %.1fus\n", p50us)
 		fmt.Printf("latency p99:      %.1fus\n", p99us)
 		fmt.Printf("latency p999:     %.1fus\n", p999us)
@@ -251,9 +238,9 @@ func report(ctrs *counters, lats []int64) {
 	}
 
 	// Single machine-parseable line for harness scripts.
-	fmt.Printf("SUMMARY attempted=%d connected=%d dial_failed=%d sub_failed=%d died_early=%d sent=%d recv=%d server_errors=%d delivered_per_s=%.0f p50_us=%.1f p99_us=%.1f p999_us=%.1f max_us=%.1f\n",
+	fmt.Printf("SUMMARY attempted=%d connected=%d dial_failed=%d sub_failed=%d died_early=%d sent=%d recv=%d server_errors=%d delivered_per_s=%.0f p50_us=%.1f p99_us=%.1f p999_us=%.1f max_us=%.1f samples=%d\n",
 		attempted, connected, dialFailed, subFailed, diedEarly, sentN, recvN, errTotal,
-		float64(recvN)/(*duration).Seconds(), p50us, p99us, p999us, maxus)
+		float64(recvN)/(*duration).Seconds(), p50us, p99us, p999us, maxus, samples)
 
 	switch {
 	case connected == 0:
@@ -271,7 +258,7 @@ func report(ctrs *counters, lats []int64) {
 	case errTotal > 0:
 		fmt.Fprintln(os.Stderr, "FAIL: server rejected messages (see error counts); not a clean run")
 		os.Exit(5)
-	case recvN == 0:
+	case *publishers != 0 && recvN == 0:
 		fmt.Fprintln(os.Stderr, "FAIL: zero messages received; not a clean run")
 		os.Exit(6)
 	}
@@ -297,7 +284,7 @@ func wallClockResolution() int64 {
 	return minD
 }
 
-func runConn(ctx context.Context, wg *sync.WaitGroup, url, channel string, isPublisher bool, rate float64, duration time.Duration, ctrs *counters, samples chan<- sample) {
+func runConn(ctx context.Context, wg *sync.WaitGroup, url, channel string, isPublisher bool, interval, duration time.Duration, ctrs *counters, lat *latencyHist) {
 	defer wg.Done()
 	ctrs.attempted.Add(1)
 	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -400,44 +387,28 @@ func runConn(ctx context.Context, wg *sync.WaitGroup, url, channel string, isPub
 				T int64 `json:"t"`
 			}
 			if json.Unmarshal(msg.Data, &d) == nil && d.T > 0 {
-				select {
-				case samples <- sample{latencyNs: time.Now().UnixNano() - d.T}:
-				default:
-				}
+				lat.record(time.Now().UnixNano() - d.T)
 			}
 		}
 	}()
 
 	if isPublisher {
-		// Publish at the configured rate
-		interval := time.Duration(float64(time.Second) / rate)
 		pubCtx, pubCancel := context.WithTimeout(ctx, duration)
 		defer pubCancel()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-pubCtx.Done():
-				goto done
-			case <-ticker.C:
-				payload, _ := json.Marshal(map[string]any{
-					"type":    "publish",
-					"channel": channel,
-					"data":    map[string]int64{"t": time.Now().UnixNano()},
-				})
-				if err := c.Write(ctx, websocket.MessageText, payload); err != nil {
-					// A write error before the duration elapsed means this
-					// established conn died mid-run (server crash, container
-					// teardown, network reset). Silent truncation here would
-					// deflate throughput invisibly, so it is counted and
-					// fails the run.
-					if pubCtx.Err() == nil && ctx.Err() == nil {
-						ctrs.diedEarly.Add(1)
-					}
-					goto done
-				}
-				ctrs.sent.Add(1)
+		err := publishLoop(pubCtx, channel, interval, func(frame []byte) error {
+			if err := c.Write(ctx, websocket.MessageText, frame); err != nil {
+				return err
 			}
+			ctrs.sent.Add(1)
+			return nil
+		})
+		// A write error before the duration elapsed means this
+		// established conn died mid-run (server crash, container
+		// teardown, network reset). Silent truncation here would
+		// deflate throughput invisibly, so it is counted and
+		// fails the run.
+		if err != nil && pubCtx.Err() == nil && ctx.Err() == nil {
+			ctrs.diedEarly.Add(1)
 		}
 	} else {
 		// Subscriber-only, wait out the duration. The reader goroutine
@@ -455,7 +426,52 @@ func runConn(ctx context.Context, wg *sync.WaitGroup, url, channel string, isPub
 		case <-time.After(duration):
 		}
 	}
-done:
 	_ = c.Close(websocket.StatusNormalClosure, "")
 	<-readDone
+}
+
+// publishLoop calls send with a publish for channel once per interval, until
+// ctx ends or send fails, and returns that failure. The frame's data holds the
+// time to measure the latency from. The frame is built here, not in send, so
+// that the tests see the time that really goes out.
+//
+// It skips nothing. When a send blocks past the time later ones are due, they
+// go out right after it, stamped with the time each was due. The delay counts
+// as their latency, because without the stall they would have been on their
+// way. A time.Ticker drops them instead, and the stall then shows in a single
+// sample. What is still overdue when ctx ends is not sent.
+//
+// A publish that is not late is stamped when it goes out. Its timer always
+// fires a little after the due time, which is this program's delay and not the
+// server's.
+//
+// Catching up after a stall of several seconds can exceed the server's rate
+// limits, and the run then fails with exit code 5. That is correct, because
+// the load it reports was not held.
+func publishLoop(ctx context.Context, channel string, interval time.Duration, send func(frame []byte) error) error {
+	start := time.Now()
+	for n := 1; ctx.Err() == nil; n++ {
+		stamp := time.Now()
+		if wait := start.Add(time.Duration(n) * interval).Sub(stamp); wait > 0 {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(wait):
+			}
+			stamp = time.Now()
+		} else {
+			// Counted back from now, not on from start: the wall clock may
+			// have been adjusted since then, and the reader goes by it.
+			stamp = stamp.Add(wait)
+		}
+		frame, _ := json.Marshal(map[string]any{
+			"type":    "publish",
+			"channel": channel,
+			"data":    map[string]int64{"t": stamp.UnixNano()},
+		})
+		if err := send(frame); err != nil {
+			return err
+		}
+	}
+	return nil
 }

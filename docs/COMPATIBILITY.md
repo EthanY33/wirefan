@@ -20,11 +20,15 @@ Specified in [`PROTOCOL.md`](PROTOCOL.md).
 
 - The `/v1/connect` endpoint and the `connected.version` value `"v1"`.
 - Frame types and their fields: `connected`, `subscribe`, `subscribed`,
-  `unsubscribe`, `unsubscribed`, `publish`, `event`, `error`.
+  `unsubscribe`, `unsubscribed`, `publish`, `published`, `event`, `error`.
+  `published` and the optional `ref` of `publish` and `error`
+  (`PROTOCOL.md` §5.7) are additive in a minor release: a client that sends
+  no `ref` never gets either.
 - Error `code` values and WebSocket close codes. New codes such as
-  `BAD_FRAME` (binary inbound frames refused per `PROTOCOL.md` §2) are
-  additive in minor releases; clients already treat an unknown code as a
-  failure of the operation it answers.
+  `BAD_FRAME` (binary inbound frames refused per `PROTOCOL.md` §2) and
+  `FORBIDDEN_SCOPE` (only for an API key that was created with `scopes`,
+  `PROTOCOL.md` §13.2) are additive in minor releases; clients already treat
+  an unknown code as a failure of the operation it answers.
 - Channel naming rules, including the `private-`, `presence-` and `_`
   prefixes.
 - The keys of `_wirefan-stats` event payloads.
@@ -39,21 +43,44 @@ release, with a published schedule for retiring `v1`.
 
 ### HTTP API
 
-- Paths, methods and authentication schemes of `/v1/health`,
-  `/v1/auth/sign` and `/v1/keys`.
+- Paths, methods and authentication schemes of `/v1/health`, `/v1/ready`,
+  `/v1/auth/sign`, `/v1/publish`, `/v1/keys`, `/v1/keys/{id}` and
+  `/v1/keys/{id}/rotate`.
 - Status codes and JSON field names of their responses. Minor releases may
   add response fields.
+- What the `scopes` of an API key allow (`PROTOCOL.md` §13.2). An upgrade
+  never gives an existing key more or less access.
 - `/metrics` and `/debug/pprof/*` stay on the admin listener.
 
 ### Command line and environment
 
 - Every flag: `--listen`, `--admin-addr`, `--allowed-origins`, `--dev`,
-  `--store`, `--db-path`, `--registry`, `--fanout`, `--version`.
+  `--store`, `--db-path`, `--registry`, `--fanout`, `--version`,
+  `--log-level`, `--log-format`, `--key-rate`, `--key-burst`,
+  `--conn-publish-rate`, `--conn-publish-burst`,
+  `--max-channels-per-conn`, `--max-subscribers-per-channel`,
+  `--max-frame-bytes`, `--slow-consumer-policy`.
 - Every environment variable: `WIREFAN_ADMIN_TOKEN`, `WIREFAN_STATE_DIR`,
-  `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`.
+  `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
+  `WIREFAN_KEY_IP_BURST`, and `WIREFAN_KEY_SECRET`, which only
+  `wirefan tail` and `wirefan publish` read.
 - Their default values.
+- These commands: their names, flags, arguments, default values and exit
+  status, which is 0 if they did what was asked and 1 if not.
+  - `wirefan db backup [--db-path FILE] DEST` and `wirefan db check FILE`.
+  - `wirefan keys create --name NAME`, `wirefan keys list` and
+    `wirefan keys revoke ID`, all with `--admin-addr` and `--state-dir`.
+    With `--json`, `create` and `list` print what `POST /v1/keys` and
+    `GET /v1/keys` answer.
+  - `wirefan tail CHANNEL` and `wirefan publish CHANNEL JSON`, both with
+    `--url` and `--key`. If JSON is `-`, `publish` reads the message from
+    standard input. Each `event` frame they print is one line, with the JSON
+    that the server sent. Only the control characters U+007F to U+009F are
+    written as escapes, such as `\u009b`, which does not change the value.
+    `tail` exits with 0 after an interrupt (SIGINT or SIGTERM) and with 1 if
+    anything else ends it.
 
-Minor releases may add flags and variables.
+Minor releases may add commands, flags and variables.
 
 ### Prometheus metrics
 
@@ -77,7 +104,8 @@ Minor releases may add flags and variables.
 
 - Go packages under `internal/`. They cannot be imported from outside the
   module and change freely.
-- Log line wording and structure.
+- Log line wording and structure, and the wording and layout of what commands
+  print, apart from JSON.
 - Performance characteristics. Numbers in
   [`BENCHMARKS.md`](BENCHMARKS.md) describe one measured setup.
 - The embedded demo page served at `/`.

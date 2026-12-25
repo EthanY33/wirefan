@@ -27,6 +27,9 @@ exactly what that covers.
   replies, no longer holds a connection open indefinitely. WebSocket
   connections are not affected, and the admin listener still has no write
   timeout, so `pprof` profiles and traces can run long.
+- A request to `/v1/auth/sign` that was open when its API key was revoked
+  still got a token if its body arrived later. The key is now checked again
+  once the body is in, so a revoke stops such a request too.
 - Behind a trusted proxy, every `X-Forwarded-For` header line is now read as
   one list, in order. A proxy that adds its hop as a new header line (for
   example HAProxy's `option forwardfor`) no longer lets a client choose its
@@ -35,30 +38,229 @@ exactly what that covers.
   and fails unless the release directory holds exactly those two files, so
   no other artifact from the same run can be added to a release or be
   covered by `SHA256SUMS`.
+- `deploy/wirefan.service` runs wirefan in a tighter sandbox: no
+  capabilities, only IPv4 and IPv6 sockets, a system call filter, and no
+  view of other users' processes. `systemd-analyze security` rates it 1.3
+  instead of 5.8, where lower is better. systemd now also creates
+  `/var/lib/wirefan` if it is missing. A server that is already set up keeps
+  its old unit until `provision.sh` runs on it again, which also rewrites
+  the Caddyfile and saves the previous one as `.bak`. See `docs/DEPLOY.md`,
+  step 5. An `--admin-addr` that names its interface, such as
+  `[fe80::1%wg0]:6060`, then needs a drop-in, which step 9 has.
+- The restore steps in `docs/DEPLOY.md` section 8 put the backup in place with
+  `install -T` instead of `cp`. The manual rollback in section 7 and the
+  automatic one in `deploy.sh` delete `wirefan.db` before they copy the snapshot
+  back. If somebody who had broken into wirefan left a link in place of
+  `wirefan.db`, all three used to overwrite the file it points to as root and
+  give it to wirefan. If you keep a copy of the steps, replace it. A server gets
+  the new `deploy.sh` when you copy the current `deploy/` directory to it.
+- New API keys get an id that nobody can work out. It came from the same
+  generator as the socket and event ids that clients see, which can be
+  predicted from a few of them, and the id of a key is enough to connect and
+  publish with it. Existing keys keep their id, so replace one if you count on
+  nobody knowing its id.
+
+### Added
+
+- `POST /v1/keys/{id}/rotate` gives an API key a new secret. Its id, the open
+  connections and the tokens already signed stay as they are, so only your app
+  server needs the new secret. Before, the only way to stop a leaked secret was
+  to revoke the key, which disconnected every visitor and meant a new id in the
+  web page. The old secret works for another 24 hours, or for as long as
+  `?grace=` says. After a leak use `?grace=0`, which stops it at once.
+  `GET /v1/keys` shows `previous_valid_until` while an old secret still works.
+  "Replace the secret of a key" in section 6 of `docs/DEPLOY.md` has the steps
+  for a planned change and for a leak.
+- An API key can be limited when it is created. `POST /v1/keys` takes
+  `scopes`, with `"publish": false` for a key that may only listen and
+  `"channel_prefixes"` for one that may use only some channels. Before, any
+  visitor of a page could publish to the channels the page listens to, because
+  the key id in it is public. A limited key gets the new error code
+  `FORBIDDEN_SCOPE` on a WebSocket and `403` from `/v1/auth/sign` and
+  `/v1/publish` for what it may not do, and the JavaScript client treats that
+  code as final. Existing keys keep full access. "A key that can only listen"
+  in section 6 of `docs/DEPLOY.md` shows how to set this up for a web page, and
+  section 13.2 of `docs/PROTOCOL.md` has the rules.
+- `POST /v1/publish` lets an app server publish with one HTTP request. Before,
+  it had to keep a WebSocket open and subscribe to the channel first. The
+  request takes the id and the secret of an API key, as `/v1/auth/sign` does,
+  and the body `{"channel": ..., "data": ...}`. It works on `private-` and
+  `presence-` channels too and answers `202` with the id of the event. Of the
+  rate limits only the one of the API key applies, and above it the answer is
+  `429`. Section 13.1 of `docs/PROTOCOL.md` has all the answers.
+- A client can ask for an answer when it publishes on a WebSocket. It adds a
+  `ref`, a string of its own choice, to the `publish` frame. If the server
+  accepts the publish, only that client gets the new `published` frame with
+  the `ref` and the id of the event. If not, the `error` frame has the `ref`.
+  Before, a successful publish got no answer, and of two publishes to one
+  channel nobody could tell which one an error was about. Nothing changes for
+  a client that sends no `ref`. Section 5.7 of `docs/PROTOCOL.md` has the
+  rules.
+- JavaScript client: `publishWithAck(channel, data)` publishes, waits for that
+  answer and resolves with the id of the event, or rejects with the reason why
+  that publish was refused. `publish()` works as before. Against a server up
+  to 1.0.2 the call always times out, although the message goes out.
+  `clients/js/README.md` says what each outcome means.
+- `WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` limit how much of one API
+  key's message budget a single client address may use, so one visitor cannot
+  use up a key that many people share, such as a public demo key. The address
+  that goes over gets `RATE_LIMITED`, and everyone else on the key is not
+  affected. Off unless you set the rate. Before turning it on, read the notes
+  in `deploy/.env.example`: `WIREFAN_TRUSTED_PROXIES` has to be right.
+- Seven flags set limits that used to be built in: `--key-rate` and
+  `--key-burst` for one API key, `--conn-publish-rate` and
+  `--conn-publish-burst` for one connection, `--max-channels-per-conn`,
+  `--max-subscribers-per-channel` and `--max-frame-bytes`. Each defaults to
+  the value it always had. A value outside its range is an error at startup
+  that names the flag and the range. "Tuning limits" in section 10 of
+  `docs/DEPLOY.md` says what raising each one costs.
+- `--slow-consumer-policy` decides what happens to a client that falls
+  behind: `disconnect` (the default, as before), `drop-oldest` or
+  `drop-newest`. With a drop policy the client stays connected and is not
+  told that it missed messages, on any channel.
+  `wirefan_messages_dropped_total` counts them under the new reasons
+  `drop_oldest` and `drop_newest`. A client that takes nothing, or very
+  little, for 10 seconds is still disconnected. See "Clients that fall behind"
+  in section 10 of `docs/DEPLOY.md`.
+- The metric `wirefan_rate_limited_total` counts the requests that a rate
+  limit refused, by whose limit it was (`scope`: `conn`, `key_ip` or `key`)
+  and by kind (`op`: `publish` or `control`).
+- The metric `wirefan_conn_closed_total` counts the connections that have
+  ended, by `reason`: `client`, `message_too_big`, `slow_consumer`,
+  `key_revoked`, `shutdown`, `liveness` or `write_timeout`. Section 9 of
+  `docs/DEPLOY.md` explains each one and has three example queries to alert
+  on.
+- Every reason of `wirefan_upgrade_rejected_total` and of
+  `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
+  value 0, so `rate()` and `increase()` no longer miss the first refusal or
+  drop.
+- `wirefan tail --key ID CHANNEL` prints every event on a channel, one JSON
+  object per line. Control characters in it are escaped, so that a message
+  cannot give commands to your terminal. `wirefan publish --key ID CHANNEL JSON`
+  sends a message and waits until the server sends it back, so its exit status
+  tells a script whether the message went through. `--url` names the server
+  (default `ws://127.0.0.1:8080`). On `private-` and `presence-` channels both
+  need the secret of the key in the new variable `WIREFAN_KEY_SECRET`.
+- `wirefan keys create --name NAME`, `wirefan keys list` and
+  `wirefan keys revoke ID` manage API keys on a running server, without a
+  `curl` request written by hand. Only a key with `scopes` and a new secret
+  still need one, and section 6 of `docs/DEPLOY.md` has both. The commands
+  find the admin token where the server keeps it and never print it. If the
+  admin listener is not on `127.0.0.1:6060`, pass its address with
+  `--admin-addr`. `--json` prints the server's answer for a script. In the
+  Docker image, `docker exec wirefan /wirefan keys create --name app` works as
+  it is.
+- `wirefan db backup [--db-path FILE] DEST` copies the key database to a new
+  file while the server keeps running, and checks the copy.
+  `wirefan db check FILE` says whether a file is an intact key database that
+  this version can open, with its schema version and number of keys. Backups
+  and rollbacks in `docs/DEPLOY.md` no longer need the `sqlite3` package, and
+  the commands also work in the Docker image, which has no shell.
+- `GET /v1/ready` on the public listener, for uptime monitors. It answers
+  `200` `ready`, `503` `draining` during shutdown, and `503`
+  `key store unavailable` when the key database cannot be read or does not
+  answer within a second. While it cannot be read, every new connection is
+  refused, but `/v1/health` still answers `200`. `/v1/health` itself has not
+  changed.
+- The log now records API key changes and failed admin logins: one line for
+  each key created (`key.create`), given a new secret (`key.rotate`) or revoked
+  (`key.revoke`), and a warning for each request without the right admin token
+  (`admin.auth_failed`). Each carries `audit=true` and the caller's address,
+  never a secret or a token. Control characters and Unicode noncharacters in a
+  key name or a path are logged as `?`. `docs/DEPLOY.md` section 10 lists the
+  fields and how to filter for them.
+- `--log-level` (`debug`, `info`, `warn` or `error`; default `info`) and
+  `--log-format` (`text` or `json`; default `text`). `debug` adds a line
+  with the error that ended each connection, and `json` writes one object
+  per line. Without the flags, log lines look as before.
+- `clients/js/examples/token-route.mjs`, a route for your app server that
+  decides who may join a `private-` or `presence-` channel and gets the token
+  from wirefan for those who may. Copy it and give it your own access check.
+  `clients/js/README.md` shows it in a Next.js app and says how to call it
+  from Express.
+- `scripts/bench.sh` with `PUBLISHERS=0` measures the memory and goroutines
+  that an idle connection costs: about 53 KB of memory. `docs/BENCHMARKS.md`
+  has the figures and the commands under "Idle connections". The raw files of
+  every run now name the server build they tested.
 
 ### Changed
 
+- The first start of this version migrates the key database, and older
+  versions refuse to open it after that. Going back to one needs the copy from
+  before the upgrade, which `deploy.sh` makes: see "Manual rollback" in section
+  7 of `docs/DEPLOY.md`. If you upgrade without `deploy.sh`, copy the database
+  first (section 8).
 - Passing an extra argument to `wirefan` is now an error that names the
   argument. Flags stop at the first non-flag argument, so before this every
   flag after one (for example `--allowed-origins a.com b.com --dev`, written
   with a space instead of a comma) was silently ignored.
+- `POST /v1/keys` answers `400` when something follows the JSON object in the
+  body. It used to be ignored, and a brace in the wrong place can put the new
+  `scopes` there. The key would then have had full access.
 - When the key store cannot be read, `/v1/connect` and `/v1/auth/sign` now
   answer `503` with `key store unavailable` instead of `401`. The failure is
   logged, and on `/v1/connect` it is counted in
   `wirefan_upgrade_rejected_total` under `reason="store_error"` instead of
   `reason="bad_key"`. Unknown and revoked keys still get `401`. Clients
   should retry a `503` with backoff. See `docs/PROTOCOL.md`.
-- The per-connection send queue holds 256 messages instead of 64, and once
+- The per-connection send queue holds 320 messages instead of 64, and once
   it holds 64 it accepts another only while the queued bytes stay within
   1 MiB. The first 64 messages are accepted at any size, so the most one
   connection can queue is still 64 messages of 64 KiB, about 4 MiB.
+- A subscribe token is now refused with `AUTH_FAILED` when the last character
+  of its signature is not the one the server issued. Three other characters
+  used to pass there as well. That was harmless, because a token works only
+  once however it is spelled, and every token the server issues still works.
+- An entry in `WIREFAN_TRUSTED_PROXIES` that is not an IP address or CIDR is
+  now named in a warning at startup. It used to be dropped without a word,
+  and behind that proxy the limit of 200 connections per client IP then
+  applied to all clients together. The server still starts.
+- The log gets at most one `ws upgrade failed` warning a second, after the
+  first ten since the start. There was one for every failed upgrade, so anybody
+  who knew the id of a key could write as many as they liked, and journald then
+  drops other lines of the same service, such as those about API key changes.
 - JavaScript client: `authorize()` now has a deadline, `authorizeTimeoutMs`
   (default: the value of `ackTimeoutMs`). If it does not settle in time the
   attempt fails with the new `AuthorizeTimeoutError`, which a resubscribe
   reports and retries.
+- JavaScript client: it now stops for good when the server revokes or refuses
+  its API key. Before, it redialed forever and a pending `connect()` never
+  settled. The `closed` event has two new reasons for this: `key-revoked`,
+  when the key is revoked while the client is connected, and `auth-failed`,
+  when the server answers `401` `invalid key`. A TypeScript `switch` that has
+  to cover every `closed` reason needs both. Upgrade the server before the
+  client. Up to 1.0.2 it also answers `401` `invalid key` while it cannot read
+  its key database, and the client would then stop although the key is valid.
+  With the new option `fetch: false` it keeps retrying.
+- JavaScript client: from the second failed dial in a row on, it also sends a
+  plain `GET` to the connect URL to learn why it is refused, and
+  `reconnecting` events carry a `hint` when the reason is the per-IP
+  connection cap (`ip-cap`) or a server that is shutting down (`draining`).
+  The new option `fetch` takes the function to send it with, or `false` to
+  send none. With an injected `webSocket` nothing is sent unless `fetch` is
+  given. If your page has a Content-Security-Policy, allow the `https://`
+  form of the server's address in `connect-src` too, next to the `wss://`
+  one.
+- The `401`, `429` and `503` refusals of `/v1/connect` now carry
+  `Access-Control-Allow-Origin: *`, so that a page on another origin can read
+  the reason too. They hold no secret, and no other reply has the header.
+- JavaScript client: in a browser, a client that is waiting to reconnect now
+  tries again within about a second when the network comes back, its tab
+  becomes visible again or the page returns from the back/forward cache.
+  Before, it always waited for its next retry, up to 19 s away. The attempts
+  are then counted from 1 again, also toward `maxAttempts`, and
+  `reconnecting` fires again with the shorter delay. If it happens during a
+  dial, the count starts over once that dial has failed. The new option
+  `eventTarget` names the object to listen on, or turns this off with `false`.
 
 ### Fixed
 
+- The nightly backup in `docs/DEPLOY.md` section 8 copied the same old file
+  every night, because only the copy was scheduled and not the snapshot it
+  copies. Restoring that file would lose newer API keys and make revoked ones
+  valid again. The job there now takes a new snapshot on every run and fails
+  when the snapshot fails. If you set up the old one, replace it, and delete
+  `/tmp/wirefan-snapshot.db` on the server, which every user there can read.
 - Binary WebSocket data frames are no longer treated as protocol JSON.
   `readPump` now answers them with `{"type":"error","code":"BAD_FRAME",
   "message":"binary frames are not supported"}` and does not call
@@ -74,6 +276,14 @@ exactly what that covers.
   messages totalling more than 1 MiB can still close a subscriber on a slow
   link or a busy host; `docs/PROTOCOL.md` section 9 lists the remaining
   cases.
+- A client that was reading could be closed with `1008` after it had sent many
+  requests at once that the server refused, for example over a rate limit. The
+  `error` answers filled its send buffer, and the next event found no room. With
+  `--conn-publish-rate` and `--key-rate` raised, one short pause of a busy
+  publisher was enough. An `error` frame is now left out while as many messages
+  wait for the client as its own requests can bring it at once (264 by default).
+  `wirefan_rate_limited_total` still counts every request that a rate limit
+  refused. See section 11 of `docs/PROTOCOL.md`.
 - JavaScript client: a channel refused with `SUBSCRIBE_FAILED` on
   resubscribe is now kept and retried with backoff (with a fresh token on
   private channels) instead of being dropped, since the server sends it only
@@ -85,11 +295,62 @@ exactly what that covers.
 - JavaScript client: after a reconnect, one `authorize()` call that never
   settled kept every later channel from resubscribing, with no error and no
   retry. Channels are now restored side by side.
+- JavaScript client: after a reconnect, a channel could stay silent although
+  its handle was active. This happened when the app unsubscribed from it and
+  subscribed again before the resubscribe was answered, and the server refused
+  that last subscribe for the moment, for example with `RATE_LIMITED`. Every
+  later `subscribe()` to the channel then returned an active handle that got
+  nothing until the next reconnect. The client now asks the server again. In the
+  same situation, a resubscribe that is refused for good no longer ends the new
+  subscription with it.
+- JavaScript client: an `authorize()` call that fails only after its connection
+  has dropped no longer counts against the next one. `subscribe()` rejected
+  with that error although the client had restored the channel by then, and the
+  server went on sending messages that nobody received. The call now takes the
+  restored channel over, as `clients/js/README.md` says. After `close()` such a
+  failure no longer fires an `error` event.
+- JavaScript client: `close()` now also ends a `subscribe()` that is waiting
+  for `authorize()`. Before, it settled only once that call did, so a call that
+  never settled left it open for good.
+- JavaScript client: a value in the `reconnect` option that is there but
+  `undefined` now means the default, as in every other option. Before,
+  `maxAttempts: undefined` closed the client for good after its first failed
+  dial, and with an undefined delay it dialed a server that was down again and
+  again without a pause.
+- JavaScript client: in a TypeScript app with `strict` on, the `webSocket`
+  option now takes the browser's `WebSocket` and the class of the `ws`
+  package. Both worked when the app ran, but did not compile.
+- JavaScript client: `connect()` called in a `disconnected` listener resolved
+  at once, although the client was offline. It now resolves when the client is
+  connected again. If the client closes before that it rejects, so catch the
+  error there, because Node exits on one that nothing handles.
+- JavaScript client with the `ws` package as `webSocket`: calling `close()`
+  while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
+  ended the whole Node process with an unhandled `error` event. The client
+  now handles that event.
+- JavaScript client on Node 22: a dial that fails is noticed right away.
+  Node 22 reports it with an `error` event and no `close`, so the client used
+  to wait out `handshakeTimeoutMs` (10 s) before each retry.
+- The `authorize` examples in `README.md` and `clients/js/README.md` did not
+  look at the status of the answer. When the token route failed for a moment
+  with a JSON body, the client subscribed without a token, which wirefan
+  refuses, and gave the channel up. If you copied one of them, copy it again:
+  it now returns an empty string for a `403` and throws for any other failure,
+  so that a resubscribe is retried. Both use the path and field names of the
+  new route, so check those against your own.
 - `deploy/deploy.sh` no longer leaves wirefan stopped, or with a truncated
   binary, when saving the previous binary or installing the new one fails
   (for example on a full disk). The binary is installed through a temporary
   file and a rename, and each failing step restarts the service on the
   unchanged binary where possible and exits with a `FATAL` message.
+- `provision.sh` and `deploy.sh` start on the server when `deploy/` was copied
+  from a checkout on Windows. Git for Windows gave these files Windows line
+  endings by default, and both then ended with
+  `env: 'bash\r': No such file or directory`. A checkout that you already have
+  keeps them, so commit any changes of your own in `deploy/`, and then run
+  `git rm -r deploy` and `git checkout HEAD -- deploy` once. Copy the folder in
+  Git Bash: the `scp` that comes with Windows drops the execute permission of
+  the scripts. See `docs/DEPLOY.md`, step 5.
 - The early-reopen command documented in `deploy/demo/egress-guard` now
   works: it creates a marker that makes the guard ignore the cap for the
   rest of the month, where before the guard stopped the services again at
@@ -99,6 +360,24 @@ exactly what that covers.
   most 2 ahead of the server's connection count, and rescans peers at most
   twice per frame. The first pulse from a new sender is still drawn from its
   place in the diagram.
+- The demo page printed the code of a server error twice, as in
+  `LIMIT_SUBSCRIBERS: LIMIT_SUBSCRIBERS: max subscribers per channel`. It now
+  prints it once.
+- When the limit on connections per address keeps a visitor out of the demo
+  page, the page still says so after it stops trying. It used to change to
+  "Could not reach the server" after about 50 seconds.
+- On a phone 320 px wide, the status in the header of the demo page no longer
+  covers the end of the name while it says "Connecting", "Reconnecting" or
+  "Key rejected".
+- The load generator (`cmd/loadtest`) could lose latency samples in a large
+  run without saying so, and it skipped the publishes that came due while a
+  write was blocked. It now counts every sample, and it sends those publishes
+  late and times them from when they were due, so a stalled publisher shows up
+  as higher latency. The `SUMMARY` line ends with the number of `samples`. A
+  `--rate` of 0 or less is refused with a message instead of a panic. No
+  published benchmark number was affected.
+- The demo page says so when its key is revoked while it is open. It used to
+  retry eight times and then report that it could not reach the server.
 
 ## [1.0.2] - 2026-11-16
 

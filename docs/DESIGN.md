@@ -23,9 +23,10 @@ loopback admin listener; one sqlite file (or memory); WebSocket
 upgrade at `/v1/connect`; REST control plane at `/v1/*`;
 per-subscriber FIFO ordering (each subscriber sees a single
 publisher's messages on a single channel in publish order); three
-slow-consumer backpressure policies, of which a shipped binary uses
-**disconnect** (§9); two `Fanout` and two `Registry` impls selectable
-at boot (`--fanout`, `--registry`) for benchmark comparability.
+slow-consumer backpressure policies, **disconnect** unless
+`--slow-consumer-policy` names another (§9); two `Fanout` and two
+`Registry` impls selectable at boot (`--fanout`, `--registry`) for
+benchmark comparability.
 Beside the server, `clients/js` holds `@wirefan/client`, a TypeScript
 client SDK (0.1.0, not yet published to npm, versioned separately
 from the server per COMPATIBILITY.md). Its vendored build,
@@ -50,7 +51,7 @@ flowchart LR
 
   subgraph wirefan
     Up[Upgrade handler<br/>/v1/connect]
-    REST[REST handler<br/>/v1/keys, /v1/auth/sign]
+    REST[REST handler<br/>/v1/keys, /v1/auth/sign, /v1/publish]
     Conn[Conn<br/>read+write pumps]
     Hub[Hub<br/>conn set + drain + revoke]
     Reg[Registry<br/>name -> *Channel]
@@ -62,7 +63,7 @@ flowchart LR
   end
 
   Browser-- WS -->Up
-  AppSrv-- POST /v1/auth/sign -->REST
+  AppSrv-- POST /v1/auth/sign, /v1/publish -->REST
   Admin-- POST, DELETE /v1/keys -->REST
   Up-->Conn
   Conn-->Hub
@@ -72,6 +73,9 @@ flowchart LR
   Fan-->Ch
   Ch-- send chan -->Conn
   REST-->St
+  REST-- Lookup -->Reg
+  REST-- publish -->Fan
+  REST-->RL
   REST-. CloseKey on revoke .->Hub
   Up-->St
   Conn-->RL
@@ -91,9 +95,9 @@ two boxes, and `internal/auth` has none of its own):
 | Registry    | `internal/registry`    | Interface + `sync.Map` + 16-shard `RWMutex+map` impls; empty-channel sweep. |
 | Auth        | `internal/auth`        | API key gen/hash, HMAC-SHA256 channel tokens, jti replay cache.      |
 | Store       | `internal/store`       | Interface + `memory` + `sqlite` (WAL, BUSY=5s, versioned schema).    |
-| RateLimit   | `internal/ratelimit`   | `golang.org/x/time/rate` token bucket per `key_id` + GC loop.        |
+| RateLimit   | `internal/ratelimit`   | `golang.org/x/time/rate` token buckets + GC loop: one bucket per `key_id`, and one per `key_id` and client address when that limit is on (§10). |
 | Metrics     | `internal/metrics`     | Prometheus collectors and the `_wirefan-stats` snapshot.             |
-| Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/health`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
+| Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/publish`, `/v1/health`, `/v1/ready`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
 
 Sources: `internal/{hub,conn,fanout,registry,auth,store,ratelimit,metrics,server}/`.
 The client SDK is outside the Go module's packages: TypeScript in
@@ -158,7 +162,10 @@ given subscriber before the next begins. Under `--fanout=sharded`
 the read goroutine only enqueues, but a channel always maps to the
 same worker queue, and one worker drains that queue in order (§4.1).
 Result: **per-subscriber FIFO for a single publisher on a single
-channel**. Across channels there is no guarantee: under the sharded
+channel**. An app server that publishes over HTTP counts as one
+publisher if it sends each request after the answer to the one before
+it; requests in flight together race like two publishers. Across
+channels there is no guarantee: under the sharded
 pool, one publisher's messages to two channels can go to different
 workers and reach a subscriber of both out of order. Under the default
 per-conn fanout, two publishers racing on one channel may be observed in
@@ -347,7 +354,9 @@ the whole window left `Shutdown` an expired context, `Run` returned
 (`TestRunShutdownIsBoundedAndNotFatal`).
 
 The fanout closes last because a conn that `Drain` force-closed can
-still be inside a publish until its pumps exit. Closing the
+still be inside a publish until its pumps exit, and a
+`POST /v1/publish` that came in just before the shutdown can still be
+running until the public listener is down. Closing the
 `ShardedPool` earlier would let that publish land in a pool whose
 `Broadcast` is a silent no-op after `Close`, while the publish is
 still counted.
@@ -410,13 +419,13 @@ type Fanout interface {
 
 | Impl              | Flag                | When it wins                                                       |
 | ----------------- | ------------------- | ------------------------------------------------------------------ |
-| `PerConn`         | `--fanout=per-conn` | Default. Inline call from publisher's read goroutine; zero extra hops. |
+| `PerConn`         | `--fanout=per-conn` | Default. Inline call on the goroutine that handles the publish; zero extra hops. |
 | `ShardedPool`     | `--fanout=sharded`  | Worker pool sized to `GOMAXPROCS`, FNV-shard by `channel.Name`; overlaps broadcasts across cores when many channels are hot. |
 
 `PerConn` is one line: `hub.Broadcast(c, msg)`. It runs on the
-publisher's goroutine and adds no hop or queue; the cost is that the
-publisher's read goroutine does the whole send loop. Its `Close` is a
-no-op.
+publisher's goroutine, which is the conn's read goroutine or that of a
+`POST /v1/publish`, and adds no hop or queue; the cost is that this
+goroutine does the whole send loop. Its `Close` is a no-op.
 
 `ShardedPool` decouples publish from broadcast: each broadcast becomes
 a `job` enqueued onto one of `workers` queues (capacity 1024 each;
@@ -459,14 +468,16 @@ type Registry interface {
 | `Sharded`  | `--registry=sharded`  | Mostly-write or churning channel sets: 16 fixed shards, RWMutex per shard. |
 
 `SyncMap` uses Go's `sync.Map`, which is optimised for read-mostly
-maps with stable keys. A publish never touches the registry: it takes
-the `*Channel` from the conn's own subscription map. A channel is
-created by its first subscribe, and after that the registry is read by
-later subscribes to the same name (`GetOrCreate`), by the sweeper's
-`Range` (§3.2, invariant 6), by the stats loop's `GetOrCreate` every
-5 s and by `Len` for the `wirefan_channels` gauge. The read-mostly fit
-therefore comes from subscribe traffic on a stable channel set, not
-from broadcasts.
+maps with stable keys. A publish on a WebSocket never touches the
+registry: it takes the `*Channel` from the conn's own subscription map.
+One over HTTP has no such map and asks the registry with `Lookup`
+(§5.1). A channel is created by its first subscribe, and after that the
+registry is read by later subscribes to the same name (`GetOrCreate`),
+by HTTP publishes, by the sweeper's `Range` (§3.2, invariant 6), by the
+stats loop's `GetOrCreate` every 5 s and by `Len` for the
+`wirefan_channels` gauge. The read-mostly fit therefore comes from
+subscribes and HTTP publishes on a stable channel set, not from
+publishes on a WebSocket.
 
 `Sharded` keeps a fixed array of `RWMutex+map[string]*Channel` shards
 (FNV32a hash, modulo 16). It is meant for workloads that churn the
@@ -485,9 +496,12 @@ of the whole registry.
 ```go
 type Store interface {
     CreateKey(ctx context.Context, name, secretHash string) (Key, error)
+    CreateScopedKey(ctx context.Context, name, secretHash string, scopes *auth.Scopes) (Key, error)
     LookupKey(ctx context.Context, id string) (Key, error)
     ListKeys(ctx context.Context) ([]Key, error)
     RevokeKey(ctx context.Context, id string) error
+    RotateSecret(ctx context.Context, id, newHash string, prevUntil *time.Time) (Key, error)
+    Probe(ctx context.Context) error
     Close() error
 }
 ```
@@ -517,8 +531,8 @@ the hash. `auth.VerifySecret` uses `crypto/subtle.ConstantTimeCompare`.
 
 REST endpoints take `Authorization: Bearer <admin_token>` for
 `/v1/keys` (served on the loopback admin listener), and
-`Authorization: Bearer <key_id>:<secret>` for `/v1/auth/sign` (the
-handler strips the `Bearer ` prefix if present, so a bare
+`Authorization: Bearer <key_id>:<secret>` for `/v1/auth/sign` and
+`/v1/publish` (both strip the `Bearer ` prefix if present, so a bare
 `<key_id>:<secret>` is also accepted). The admin token is never
 printed: it is read from `WIREFAN_ADMIN_TOKEN` if set, else persisted
 at `<state-dir>/admin.token` (mode 0600, reused across restarts; see
@@ -526,11 +540,92 @@ at `<state-dir>/admin.token` (mode 0600, reused across restarts; see
 `?key=<key_id>` only; the secret never crosses the browser.
 
 Revoking a key (`DELETE /v1/keys/{id}`: 204, or 404 for an unknown
-id) marks it revoked in the store, so new upgrades and sign requests
-with it get 401, and closes every live WebSocket opened with it with
-1008 `"key revoked"` (§3.3). The closes are asynchronous, so the 204
-can arrive first. Before 1.0 sockets already open on a revoked key
-kept working until they disconnected.
+id) marks it revoked in the store, so new upgrades, sign requests and
+HTTP publishes with it get 401, and closes every live WebSocket opened
+with it with 1008 `"key revoked"` (§3.3). The closes are asynchronous,
+so the 204 can arrive first. Before 1.0 sockets already open on a
+revoked key kept working until they disconnected.
+
+**Scopes.** A key has full access by default, and then whoever can read a
+channel can also publish to it. The id of a browser's key is public, so any
+visitor of a page could forge events for all the others. `POST /v1/keys`
+therefore takes optional `scopes` (PROTOCOL.md §13.2): `publish: false` for a
+key that may only listen, and `channel_prefixes` for one that may use only
+some channels. The choices behind them:
+
+- They belong to the key (`auth.Scopes`, stored in its row).
+  `UpgradeHandler` hands them to the connection, so a frame costs no store
+  lookup. They are fixed when the key is made, so no open socket can have
+  outdated ones.
+- Nothing is read as "no limit" by accident. An empty prefix list, a `null`,
+  a field the server does not know, scopes that limit nothing and anything
+  behind the JSON object are refused with 400, because each of them could be a
+  slip that would hand out full access. A stored row that does not parse is an
+  error (503), not a key without limits.
+- There is no `subscribe: false`. A publish on a WebSocket needs a
+  subscription first, so such a key could do nothing there. The field is
+  refused, so it can still be added.
+- What the scopes forbid is refused before any rate limit is charged. A page
+  that keeps trying to publish uses up nothing that others on its key need.
+- Every key can read `_wirefan-stats`, which holds only totals.
+
+Scopes limit a key and not a channel. Names are server-wide, so with the id of
+any other key that may publish, a visitor can still publish to what the page
+lets them read. That id has to stay out of browser code, and nobody may be able
+to guess it. So key ids come from `crypto/rand` (`newKeyID` in
+`internal/store/store.go`), and not from `ulid.Make`, which draws on `math/rand`
+seeded with the start time. It makes the socket and event ids that every client
+sees, and a few of those are enough to work out the ids made around them.
+
+**Replacing the secret.** Browsers never have the secret of a key, but a
+leaked one could only be stopped by revoking the key, which disconnects every
+visitor and forces a new id into the web page. `POST /v1/keys/{id}/rotate`
+replaces the secret alone (PROTOCOL.md §13.3). The row keeps the hash of the
+old one and the time when it stops working, and `checkSecret` in
+`internal/server/rest.go` accepts both until then.
+
+- At most two secrets work. A second rotate stops the oldest at once, so a key
+  does not collect secrets that nobody keeps track of.
+- The default of 24 hours is for a planned change. It would leave a leaked
+  secret working for a day, so the runbook uses `grace=0` for that, and a
+  mistake in the query is a 400 and never the default. So is a request with a
+  body, because `POST /v1/keys` takes its options there and a `grace` in it
+  would be ignored.
+- A rotate closes no socket. A token does not say with whose secret it was
+  signed, so the server cannot tell which subscriptions a leaked secret is
+  behind. A restart ends all of them, and voids the tokens as well
+  (DEPLOY.md §6).
+- A revoked key gets a 409, because a new secret would not bring it back. The
+  store replaces the secret in one `UPDATE` that leaves out revoked keys, so a
+  revoke at the same moment wins. The hashes of a revoked key stay in its row,
+  as `checkSecret` refuses the key before it looks at them.
+- The id stays, and with it what anybody can do who knows only that. If the id
+  of an app server's key leaked too and was not public before, the answer is a
+  new key.
+
+**Publishing with the secret.** `POST /v1/publish` is for a backend that
+only sends. On a WebSocket it has to subscribe to a channel before it can
+publish there, to at most 64 of them at once, and it gets all of its own
+events back. The request ends in the function that a publish on a WebSocket
+ends in (`conn.Publish`), so subscribers get the same frame. Four choices
+are deliberate:
+
+- It needs no token for a `private-` or `presence-` channel. The secret
+  can have one signed for any channel its key may use, so a token would prove
+  nothing new.
+- It looks the channel up and never creates it. A channel that does not
+  exist has nobody to send to, and creating it would let one key fill the
+  registry with names until the next sweep. The answer is a 202 anyway.
+- It refuses a body with a field it does not know, where a frame may have
+  one (PROTOCOL.md §14). A caller that asks for something this version cannot
+  do, such as leaving one socket out, should find out before the event has
+  gone to everybody.
+- It checks the key before it reads the body and again after, and so does
+  `/v1/auth/sign`. With only the second check, a stranger could make the
+  server read a body. With only the first, whoever sends the request could
+  hold the body back, for up to 15 s, and still use a key that was stopped in
+  the meantime. The second lookup does not depend on the caller still being
+  there, so an app server that does not wait for the answer loses no event.
 
 ### 5.2 HMAC channel tokens
 
@@ -581,7 +676,8 @@ and `channel` must pass the WS handler's name rules
 (`conn.ValidateChannelName`) and start with `private-` or
 `presence-`. Either failure is a 400. The endpoint no
 longer mints tokens that no subscribe could use (a socket id
-`/v1/connect` never issues, or a public or reserved channel).
+`/v1/connect` never issues, or a public or reserved channel). Last, the
+scopes of the key have to allow the channel (403, §5.1).
 
 ### 5.3 Why a separate signing secret (option b)
 
@@ -594,27 +690,28 @@ Two designs were on the table for the HMAC source:
 
 Option (b) wins for three reasons:
 
-1. **Key rotation independence.** Rotating an API key does not
-   invalidate every outstanding HMAC token in the wild. Tokens are
-   already short-lived (5 min); their signing key has its own
-   lifetime.
+1. **Key rotation independence.** Replacing the secret of an API key
+   (§5.1) does not invalidate every outstanding HMAC token in the
+   wild. Tokens are already short-lived (5 min); their signing key has
+   its own lifetime.
 2. **Leaks stay revocable.** The signing secret never leaves the
    process, so the only credential outside wirefan that can produce
    tokens is an app server's API secret, and it does so only through
    `/v1/auth/sign`. A leaked one is worth as much to an attacker as
    the signing secret would be: the endpoint does not check that the
    `socket_id` belongs to a connection opened with the calling key,
-   so the attacker can open a socket with any unrevoked `key_id` (key
-   ids are public, §5.1) and sign tokens for it on any `private-` or
-   `presence-` channel. The difference is that revoking the leaked key
-   stops those sign requests at once (§5.1), and tokens already signed
-   expire within 5 min, while the signing secret changes only on
-   restart.
+   so the attacker can open a socket with any unrevoked `key_id` (those
+   that browsers use are public, §5.1) and sign tokens for it on any
+   `private-` or `presence-` channel the leaked key may use, or publish
+   there over HTTP. The difference is that replacing the leaked secret
+   with `grace=0`, or revoking the key, stops both at once (§5.1), and
+   tokens already signed expire within 5 min, while the signing secret
+   changes only on restart.
 3. **No client confusion.** The browser never sees the signing
    secret. It lives only inside wirefan, generated at startup
    (`cmd/wirefan/main.go: run`); the operator's app server holds only
-   its API key secret, which it uses to call `/v1/auth/sign`. Two
-   different audiences, two different secrets.
+   its API key secret, which it uses to call `/v1/auth/sign` and
+   `/v1/publish`. Two different audiences, two different secrets.
 
 The signing secret is in-memory only and printed nowhere; loss of the
 secret across restarts means tokens issued before the restart fail.
@@ -632,7 +729,8 @@ connection cap (`defaultIPCap = 200` in
 `internal/server/upgrade.go`, overridable via the `WIREFAN_IP_CAP`
 env var), key revocation (which also closes live sockets, §5.1), and
 the fact that `?key=<id>` is *not* a bearer token: the secret is not
-in the URL.
+in the URL. The id alone still lets anybody publish to public channels,
+unless the key may only listen (§5.1).
 
 The cap counts IPv4 clients per address and IPv6 clients per /64
 prefix (1.0); an IPv4-mapped IPv6 address counts as the IPv4 address
@@ -660,13 +758,14 @@ wirefan's only persistent state is API keys.
 
 - **SQLite (default, `--store=sqlite`).** Single file at `--db-path`
   (default `<state-dir>/wirefan.db`), WAL journal, 5 s busy timeout.
-  Zero ops. Back it up with SQLite's online backup
-  (`sqlite3 wirefan.db ".backup <dest>"`, DEPLOY.md §8), not `cp`: in
+  Zero ops. Back it up with `wirefan db backup` (DEPLOY.md §8, and
+  "Backup and check" below), not `cp`: in
   WAL mode recent commits can still be in `wirefan.db-wal`, which a
   copy of the main file misses. The `mattn/go-sqlite3` driver is the
   only cgo dep; it's stable and well-known. The cgo cost is paid at
-  build time and on store calls (a key lookup per upgrade or sign
-  request, plus key administration), never on the publish path.
+  build time and on store calls (a key lookup per upgrade, two per sign
+  request or HTTP publish, plus key administration), never for a publish on a
+  WebSocket.
 - **Memory (`--store=memory`).** Used for tests, hermetic benchmark
   cells, and the "ephemeral demo" mode where keys vanish on restart.
 - **Postgres.** Considered, rejected for 1.x. Postgres would need a
@@ -730,18 +829,41 @@ The upgrade contract:
   `-wal`/`-shm` to `<file>.prev` as one set, and an automatic rollback
   restores that set before reinstalling `wirefan.prev`. A manual
   rollback after an upgrade that migrated the schema has to restore
-  the `.prev` set by hand, which loses keys minted since the upgrade
-  and un-revokes keys revoked since.
+  the `.prev` set by hand, which loses keys minted since the upgrade,
+  un-revokes keys revoked since and brings back secrets replaced since.
 - **Migrations are append-only.** Shipped migrations are never edited
   or reordered; new schema changes get the next version number, and
   the runner rejects a list whose versions are not contiguous from 1,
   so a copied step with an unbumped version fails loudly instead of
   silently never running.
 
-The list currently contains only the baseline migration, because no
-post-v0.2.0 schema change has been needed yet. The runner's multi-step
-ordering, crash rollback, and resume behavior are covered by tests in
-`internal/store/migrate_test.go`.
+After the baseline, version 2 adds the `scopes` column (§5.1). Keys that
+are already in the table get NULL there, which means full access. Version 3
+adds `secret_hash_prev` and `prev_expires_at` for the old secret of a key
+that got a new one (§5.1). Both are NULL in every other key. The runner's
+multi-step ordering, crash rollback, and resume behavior are covered by
+tests in `internal/store/migrate_test.go`, and so is the upgrade from every
+earlier version.
+
+### Backup and check
+
+`wirefan db backup` and `wirefan db check` (`internal/store/maintenance.go`)
+do what operators needed the `sqlite3` tool for. They also work in the
+Docker image, which has no shell.
+
+- **The copy is made with `VACUUM INTO`** over the read-only connection
+  described above. It is one snapshot of the database, including commits
+  that are still in the `-wal`, and the server can keep writing meanwhile.
+- **wirefan creates the destination, not SQLite.** It has to be a new file,
+  and only its owner can read it. `VACUUM INTO` by itself fills an existing
+  file if it is empty, and makes a new one that other users can read.
+- **A copy that was not checked is not kept.** After it is synced to disk it
+  has to pass what `db check` does: the server's own schema check, `PRAGMA
+  integrity_check` and a count of the keys. If any step fails, the file is
+  deleted.
+- **There is no `db restore`.** Stopping the service, copying the file and
+  starting it again works (DEPLOY.md §8), and a command would first have to
+  tell for certain that no running server still has the database open.
 
 ---
 
@@ -829,13 +951,15 @@ multi-host design sketch, not a 1.x feature.
 
 ## 9. Backpressure
 
-Three policies, defined in `internal/conn/policy.go`:
+Three policies, defined in `internal/conn/policy.go`. The operator picks
+one for the whole server with `--slow-consumer-policy`
+(`cmd/wirefan/main.go: newPolicy`):
 
-| Policy             | Behaviour when send chan (256 frames, 1 MiB past the first 64) is full |
-| ------------------ | ------------------------------------------------------------------- |
-| `PolicyDisconnect` | **Default.** Returns `ErrSlowConsumer`; conn is closed with a best-effort 1008. |
-| `PolicyDropOldest` | Evicts the head of the chan and enqueues the new message; if an ack or error frame took the freed slot, or the freed bytes are not enough, drops the new one. Never blocks, never errors. |
-| `PolicyDropNewest` | Drops the new message. Never errors.                               |
+| Policy             | Flag value    | Behaviour when send chan (320 frames, 1 MiB past the first 64) is full |
+| ------------------ | ------------- | ---------------------------------------------------- |
+| `PolicyDisconnect` | `disconnect`  | **Default.** Returns `ErrSlowConsumer`; conn is closed with a best-effort 1008. |
+| `PolicyDropOldest` | `drop-oldest` | Evicts the head of the chan and enqueues the new message; if an ack or error frame took the freed slot, or the freed bytes are not enough, drops the new one. Never blocks, never errors. |
+| `PolicyDropNewest` | `drop-newest` | Drops the new message. Never errors.                 |
 
 Why disconnect is the default: in a fan-out broadcaster, a slow
 subscriber is a *correctness* problem, not just a throughput
@@ -844,18 +968,44 @@ is no longer FIFO from any individual publisher's point of view:
 they're missing messages but don't know which. Disconnect lets the
 client reconnect with a clean slate; it's a clear signal, not a
 silent corruption. This is the standard "correctness over availability
-for slow consumers" trade. The drop policies are implemented and
-unit-tested for operators who want lossy semantics (telemetry
-streams, "best effort" channels), but they are not operator-selectable
-in 1.0: `cmd/wirefan/main.go` passes `PolicyDisconnect{}` and no flag
-changes it (§14, Not in 1.0).
+for slow consumers" trade. The drop policies are for operators who want
+lossy semantics (telemetry streams, "best effort" channels) and accept
+that no client is told what it missed.
 
-Only the disconnect path is counted: each message a full buffer
-refuses under `PolicyDisconnect` increments
-`wirefan_messages_dropped_total{reason="slow_consumer"}`, while the
-drop policies discard without counting. The disconnect path also
-attempts a 1008 close; delivery is best effort (§3.2, invariant 2),
-so a fully stalled client may see 1006 instead.
+Every message lost is counted in `wirefan_messages_dropped_total`.
+`slow_consumer` counts each one a full buffer refuses under
+`PolicyDisconnect`, `drop_newest` the same under `PolicyDropNewest`, and
+`drop_oldest` each evicted frame, plus the new message when it still does
+not fit. The disconnect path also attempts a 1008 close; delivery is best
+effort (§3.2, invariant 2), so a fully stalled client may see 1006
+instead.
+
+Two limits of the drop policies are deliberate:
+
+- They do not keep a stuck client. The write deadline and the ping check
+  (§10) end the conn whatever the policy is, so a client that takes
+  nothing for 10 s is gone (1006). Without them, a peer that never reads
+  could hold a full queue, up to about 4 MiB, for as long as it likes.
+- Acks and error frames wait in the same chan, so `drop-oldest` can evict
+  one, and the client then runs into its own ack timeout. A full chan
+  refuses them under every policy already, so clients have to cope with a
+  lost answer anyway, and a second chan would let an ack overtake events.
+  The queue holds encoded frames and does not look inside them, so an
+  evicted ack is counted like an event.
+
+A drop policy only reaches what is still in the send chan. What the kernel
+has taken goes to the client however old it gets, and a ping waits behind
+it. Linux gives a connection from the same host, which is what a reverse
+proxy has, a send buffer of 2.6 MB. In a test through such a proxy, a client
+that read 200 KB/s answered its ping too late and was disconnected, although
+it never stopped reading. So under a drop policy `Run` sets that buffer to 64
+KiB (`dropSocketBuffer`; Linux makes it 128 KiB). In the same test clients
+then stayed connected at 50 KB/s, but not at 30: what the proxy itself
+buffers is out of reach. The price is speed for a client that is far away and
+connects without a proxy. No more than one buffer can be on its way at a
+time, which at a round trip of 100 ms is about 650 KB/s. `PolicyDisconnect`
+leaves the buffer to the kernel, because there a large one keeps clients
+connected through a burst.
 
 The signal path from `Send` to disconnect is non-blocking via a
 buffered `closeReq chan struct{}` of size 1: multiple concurrent
@@ -873,16 +1023,20 @@ Every limit exists to bound a specific failure mode. Sources:
 `internal/server/rest.go`, `internal/server/server.go`,
 `cmd/wirefan/main.go`.
 
-| Limit                           | Value         | Bounds                                                   |
+| Limit                           | Default       | Bounds                                                   |
 | ------------------------------- | ------------- | -------------------------------------------------------- |
-| Max inbound message size        | 64 KiB        | Per-conn memory; runaway publish payloads.               |
+| Max inbound message size, and size of a `/v1/publish` body | 64 KiB (`--max-frame-bytes`) | Per-conn memory; runaway publish payloads. |
 | Max channel name length         | 128 bytes     | Registry memory one conn can pin; the longest name an error frame echoes. |
-| Max channels per connection     | 64            | Single-conn worst case for the registry.                 |
-| Max subscribers per channel     | 10 000        | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
-| Send chan size                  | 256 frames; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading; the first 64 frames are taken at any size, so the most one conn queues is 64 frames of 64 KiB (about 4 MiB). |
-| Rate per API key, sustained / burst | 100/s / 200 | Shared by every conn on the key; publish, subscribe and unsubscribe all draw from it. |
-| Publish rate per connection, sustained / burst | 50/s / 100 | One socket's publishes, charged before the per-key bucket. |
-| Subscribe/unsubscribe rate per connection, sustained / burst | 20/s / 64 | One socket's control ops, charged before the per-key bucket. |
+| Max `ref` length of a publish   | 64 bytes      | Size of the answer that repeats it: acks and error frames stay under 1 KiB. |
+| Max channel prefixes per API key | 32           | What one subscribe or publish on the key is compared with. |
+| Max channels per connection     | 64 (`--max-channels-per-conn`) | Single-conn worst case for the registry. |
+| Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 320 queued frames). |
+| Send chan size                  | 320 frames, or 20 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than a burst the limiters admit can bring a conn, which is an event per request of the key and a `published` frame per publish of its own, so such a burst does not trip it for a conn that is reading; and more than the answers to all that one conn may send at once, so every request gets its answer. The first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
+| TCP send buffer of a conn       | 64 KiB under a drop policy (128 KiB on Linux), otherwise the kernel's choice | What a drop policy can no longer drop, and what a ping waits behind (§9). |
+| Rate per API key, sustained / burst | 100/s / 200 (`--key-rate`, `--key-burst`) | Shared by every conn on the key and by `/v1/publish`; publish, subscribe and unsubscribe all draw from it. |
+| Rate per client address on one API key, sustained / burst | off (`WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`) | What one visitor may take of a key that many people share; charged after the per-connection bucket and before the per-key one. IPv6 counted per /64. |
+| Publish rate per connection, sustained / burst | 50/s / 100 (`--conn-publish-rate`, `--conn-publish-burst`) | One socket's publishes, charged before the per-key bucket. |
+| Subscribe/unsubscribe rate per connection, sustained / burst | 20/s / 64, or the channel cap if that is more | One socket's control ops, charged before the per-key bucket. |
 | Active conns per source IP      | 200 (`WIREFAN_IP_CAP`) | Phantom-conn / runaway-tab bound; IPv6 counted per /64. |
 | Token TTL                       | 5 min         | Replay window.                                           |
 | Ping interval / pong wait       | 30 s / 10 s   | Dead-peer detection (no read deadline, see below).       |
@@ -903,7 +1057,9 @@ client that answers pings now stays connected indefinitely. This
 also departs from the spec's heartbeat line (30 s ping, 60 s pong
 timeout, read deadline reset on any inbound message): the 10 s pong
 wait finds dead peers sooner, and nothing needs resetting on data
-frames.
+frames. A ping that is due goes out before the next message, because
+coder/websocket gives up on one that has waited 5 s to be sent, and a slow
+client can take longer than that to read a large message.
 
 **Per-connection buckets are charged first (1.0).** Every conn on a
 key shares one per-key bucket, and publish, subscribe and unsubscribe
@@ -919,23 +1075,58 @@ publish. The control burst equals the per-conn channel cap so a
 client re-joining a full channel set after a reconnect never trips
 it.
 
+**One client address can be kept from using up a shared key.** The
+per-connection buckets stop one socket from draining a key, but not one
+visitor: two sockets publishing 50 a second each take the key's whole
+100, and everybody else on it gets `RATE_LIMITED`, even on a subscribe.
+That matters for a key that is public, like the demo's. With
+`WIREFAN_KEY_IP_RATE` and `WIREFAN_KEY_IP_BURST` set, each request also
+passes a bucket for its client address on that key. It is charged between
+the other two, so a request it refuses spends no per-key budget. The
+address is the one the per-IP cap counts by, and `UpgradeHandler` passes
+it to `conn.Run` in `Deps.IPKey`. This bounds how many requests an
+address sends, not how large they are. It is off by default: that is how
+1.0 behaves, and people behind one shared address also share its bucket.
+`POST /v1/publish` skips it, because no visitor has the key's secret.
+
+**Two sizes follow from other flags instead of having their own.** The send
+chan has to hold more frames than the largest burst the per-key bucket
+admits. When it did not, a burst within the limits disconnected clients
+that were reading (`11519df`). It also has to hold an answer to everything
+one conn may send at once: a request the key refuses is answered too, and
+an answer that finds the chan full is lost. And a publish with a `ref`
+brings its sender two frames, the event and the `published` that confirms
+it. So it grows with `--conn-publish-burst`, and besides with `--key-burst`,
+or with `--conn-publish-burst` and `--max-channels-per-conn` when those two
+together are more (`Limits.sendQueueSlots` in `internal/conn/conn.go`), and
+no flag can make it shorter. An error frame is left out once as many frames
+wait as one conn may send at once (`sendErrorFrame`). A client may send any
+number of requests that are refused, and when their answers filled the chan,
+the next event closed a conn that was reading. The control burst follows
+`--max-channels-per-conn`, so that a client can still rejoin all of its
+channels at once; how many of those the key admits is up to `--key-burst`.
+`--max-frame-bytes` is why the first 64 frames in the send chan have a
+bound of their own: with events of 1 MiB they could otherwise hold 64 MiB
+for one conn. Nothing the default limits allow can reach that bound, so it
+changes nothing for a server that does not raise them.
+
 Soft vs hard:
 
 - *Soft* (returns an error frame, conn stays open):
   `LIMIT_CHANNELS`, `LIMIT_SUBSCRIBERS`, `RATE_LIMITED`,
-  `RATE_LIMITED_CONN`, `RESERVED_CHANNEL`, `BAD_CHANNEL` (including a
-  name over 128 bytes).
+  `RATE_LIMITED_CONN`, `RESERVED_CHANNEL`, `FORBIDDEN_SCOPE`,
+  `BAD_CHANNEL` (including a name over 128 bytes).
 - *Hard* (closes the conn): message size (1009), slow consumer
-  (1008), key revoked (1008), failed ping/pong liveness check (no
-  close frame; the client sees 1006), write deadline expired (no
-  close frame; 1006), protocol error (1002, sent by the library),
-  drain (1001).
+  (1008, unless a drop policy is set, §9), key revoked (1008), failed
+  ping/pong liveness check (no close frame; the client sees 1006), write
+  deadline expired (no close frame; 1006), protocol error (1002, sent by
+  the library), drain (1001).
 
-Store, registry, and fanout selection plus the per-IP cap are
-runtime-configurable (`--store`, `--registry`, `--fanout`,
-`WIREFAN_IP_CAP`). Everything else in the table is a compile-time
-value, most of them in `internal/conn/conn.go` (§14, Not in 1.0).
-PROTOCOL.md §9 is the client-facing list of these limits.
+The limits that name a flag or a variable are set at startup, and so is
+the choice of store, registry and fanout. Everything else in the table is
+a compile-time value, most of them in `internal/conn/conn.go`.
+PROTOCOL.md §9 is the client-facing list of these limits, and DEPLOY.md
+("Tuning limits") says what raising one costs.
 
 ---
 
@@ -955,9 +1146,10 @@ Three layers: Prometheus metrics, slog logs, and pprof.
   - `wirefan_channels` (gauge, read at scrape time from the live
     registry through a `GaugeFunc`; includes `_wirefan-stats`)
   - `wirefan_messages_published_total` (counter: publishes accepted
-    for fanout)
-  - `wirefan_messages_dropped_total{reason}` (counter; the only
-    reason emitted is `slow_consumer`, on the disconnect path, §9)
+    for fanout, over a WebSocket or HTTP)
+  - `wirefan_messages_dropped_total{reason}` (counter: messages lost to
+    a full send chan. The reason follows from the policy, §9:
+    `slow_consumer`, `drop_oldest` or `drop_newest`)
   - `wirefan_broadcast_latency_seconds` (histogram, exp buckets
     starting at 100µs; time spent in `Fanout.Broadcast`: pushing the
     frame onto every subscriber's send buffer under `per-conn`, only
@@ -968,10 +1160,35 @@ Three layers: Prometheus metrics, slog logs, and pprof.
     happen inside `websocket.Accept` and are not counted)
   - `wirefan_auth_failures_total` (counter: failed subscribe-token
     checks)
-- **slog**: log calls go through `log/slog`'s default logger. Nothing
-  installs a handler, so Go's default applies: text lines on stderr,
-  Info level and above. There is no handler or level selection in
-  1.0.
+  - `wirefan_rate_limited_total{scope, op}` (counter: requests a rate
+    limit refused. `scope` is whose limit it was, `conn`, `key_ip` or
+    `key`, and `op` is `publish` or `control`)
+  - `wirefan_conn_closed_total{reason}` (counter: connections that have
+    ended, one count each, as `client`, `message_too_big`,
+    `slow_consumer`, `key_revoked`, `shutdown`, `liveness` or
+    `write_timeout`. The first cause recorded on the conn wins, because
+    closing it makes both pumps fail as well, and Run counts it after
+    they have returned. No recorded cause means `client`: the client
+    closed it, its TCP connection broke, or it broke the protocol.
+    coder/websocket gives writing a ping, or the answer to one, 5 s of
+    its own; when those run out it is `liveness` for our ping and
+    `write_timeout` for the client's)
+
+  Every series of the four with labels is exposed at 0 from the start, so
+  `rate()` sees the first event. No label carries a key id or a client
+  address.
+- **slog**: log calls go through `log/slog`'s default logger, by default
+  as text lines on stderr at Info level and above. `--log-level` moves
+  the level and `--log-format=json` installs a JSON handler
+  (`cmd/wirefan/main.go: setupLogging`). Text keeps Go's own default
+  handler, so its lines look the way they did in 1.0. The admin routes
+  write one `audit=true` line for each key created, given a new secret
+  or revoked, and for each request without the right admin token, and
+  never a secret or a token
+  (`internal/server/rest.go: audit`, events in DEPLOY.md §10).
+  Credentials refused on the public listener are not logged, because
+  anybody can send those: refused upgrades are counted by reason
+  instead.
 - **pprof**: `/debug/pprof/*` is mounted on the separate admin
   listener (`--admin-addr`, default `127.0.0.1:6060`) together with
   `/metrics` and `/v1/keys`, so neither profiling nor key management
@@ -1122,17 +1339,23 @@ lets 1.x minors add flags, metrics and label values), so each is a
 candidate for a 1.x minor rather than a 2.0 change:
 
 - **Operator-selectable slow-consumer policy.** The spec called for a
-  global flag plus a per-channel REST attribute. The drop policies
-  exist and are tested (§9), but nothing selects them.
+  global flag plus a per-channel REST attribute. In 1.0 the drop policies
+  exist and are tested, but nothing selects them. Later releases have the
+  flag, `--slow-consumer-policy` (§9). There is still no setting per
+  channel: channels appear with their first subscriber and have no stored
+  settings.
 - **Resource-limit flags.** The spec made the limits
   flag-configurable (`--max-channels-per-conn`,
   `--max-subscribers-per-channel`, `--max-frame-bytes`, the per-key
-  publish rate). In 1.0 they are compile-time values (§10); only the
-  per-IP cap has an override. New flags would default to today's
-  values.
+  publish rate). In 1.0 they are compile-time values; only the
+  per-IP cap has an override. Later releases have a flag for each of
+  them, and for the publish rate per connection. Every one defaults to
+  the 1.0 value (§10).
 - **Spec metric labels.** `wirefan_upgrade_rejected_total` has no
   `bad_origin` reason, and `wirefan_messages_dropped_total` has no
-  `rate_limit` or `oversize` reason (§11).
+  `rate_limit` or `oversize` reason (§11). Later releases count the last
+  two under other names: `wirefan_rate_limited_total` and
+  `wirefan_conn_closed_total{reason="message_too_big"}`.
 - **Tracing export.** The spec's `--otel-endpoint` flag was never
   added, and the unused hook behind it was removed on purpose for 1.0
   (§11). A wired exporter would still be an addition.

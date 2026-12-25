@@ -5,10 +5,9 @@ import (
 	"testing"
 )
 
-// keyBurst is the largest burst the rate limiters admit: the per-key bucket
-// (ratelimit.New(100, 200, ...) in cmd/wirefan/main.go: run), which every
-// conn on a key draws on. This package cannot import that value.
-const keyBurst = 200
+// keyBurst is the largest burst the rate limiters admit by default: the per-key
+// bucket, which every conn on a key draws on.
+const keyBurst = defaultKeyBurst
 
 // maxFrame is the inbound message cap set in readPump, which is also about
 // the size of the largest event a conn can be sent.
@@ -17,21 +16,23 @@ const maxFrame = 64 * 1024
 // TestSendQueueBounds pins the three bounds of the per-conn send queue. The
 // frame bound has to stay above the largest burst the rate limiters admit,
 // or such a burst overflows the queue of a subscriber that is reading (at 64
-// slots a 100-frame burst did). The byte bound keeps the larger frame bound
+// slots a 100-frame burst did). That is an event for every request of the
+// per-key burst, and an ack for every publish of the conn's own burst, if it
+// sends them with a ref. The byte bound keeps the larger frame bound
 // from raising what one conn can hold in memory. The first 64 frames are
 // taken whatever their size, so nothing the old 64-slot queue accepted is
 // refused.
 func TestSendQueueBounds(t *testing.T) {
 	t.Run("holds the largest admitted burst", func(t *testing.T) {
-		if sendChanSize <= keyBurst || sendChanSize <= defaultConnPublishBurst {
-			t.Fatalf("sendChanSize is %d, want more than the per-key burst (%d) and the per-conn publish burst (%d)",
+		if sendChanSize <= keyBurst+defaultConnPublishBurst {
+			t.Fatalf("sendChanSize is %d, want more than the per-key burst (%d) and the per-conn publish burst (%d) together",
 				sendChanSize, keyBurst, defaultConnPublishBurst)
 		}
 		q := newSendQueue()
-		frame := make([]byte, 4096)
+		event, ack := make([]byte, 4096), make([]byte, 1024)
 		for i := 0; i < keyBurst; i++ {
-			if !q.offer(frame) {
-				t.Fatalf("frame %d of a %d-frame burst of 4 KiB frames was refused", i+1, keyBurst)
+			if !q.offer(event) || i < defaultConnPublishBurst && !q.offer(ack) {
+				t.Fatalf("event %d of a burst of %d events of 4 KiB and %d acks, or the ack after it, was refused", i+1, keyBurst, defaultConnPublishBurst)
 			}
 		}
 	})
@@ -49,7 +50,7 @@ func TestSendQueueBounds(t *testing.T) {
 	})
 
 	t.Run("byte bound", func(t *testing.T) {
-		// 8 KiB frames reach the byte bound at 128, with half the slots free.
+		// 8 KiB frames reach the byte bound at 128, with over half the slots free.
 		q := newSendQueue()
 		frame := make([]byte, 8192)
 		n := 0

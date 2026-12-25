@@ -31,6 +31,14 @@ var (
 // jtiHexLen is the length of the hex-encoded 16-byte jti SignToken emits.
 const jtiHexLen = 32
 
+// macEncoding decodes a token's MAC. Its 43 base64 characters hold two bits
+// more than its 32 bytes need. SignToken leaves those bits zero, and Strict
+// refuses a last character that sets them: without it, three other characters
+// passed there too. CR and LF are skipped even so, which has to stay in 1.x,
+// because an app server that hands the token on with a line break behind it
+// works.
+var macEncoding = base64.RawURLEncoding.Strict()
+
 // SignToken signs a one-time-use token. Each call generates a fresh jti, so
 // distinct calls with the same args still produce distinct tokens.
 func SignToken(secret, socketID, channel string, expiry time.Time) (string, error) {
@@ -102,7 +110,7 @@ func VerifyTokenAgainst(secret, socketID, channel, tok string, cache *ReplayCach
 	if !validJTI(jti) {
 		return ErrTokenMalformed
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	sig, err := macEncoding.DecodeString(parts[2])
 	if err != nil {
 		return ErrTokenMalformed
 	}

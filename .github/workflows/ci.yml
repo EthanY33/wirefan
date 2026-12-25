@@ -12,17 +12,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Linux on both architectures the releases ship, and Windows, which
+    # CONTRIBUTING.md documents for contributors. Each leg runs to the end, so
+    # a failure on one system does not hide a failure on another.
+    #
+    # release.yml builds the binaries on the same two Ubuntu runners and runs no
+    # tests of its own, so both files have to name the same ones.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: go.mod and go.sum are tidy
+        # One leg is enough for this and for the linter below. It can't be
+        # Windows: a checkout there has CRLF line endings, and tidy writes LF,
+        # so -diff would report changes that are not real.
+        if: matrix.os == 'ubuntu-24.04'
         run: go mod tidy -diff
       - run: go build ./...
-      - run: go test -race ./...
+      # On Windows -short leaves out the one test that takes 65 seconds, as
+      # scripts/check.sh does. Linux runs it on both architectures.
+      - run: go test -race ${{ runner.os == 'Windows' && '-short' || '' }} ./...
       - uses: golangci/golangci-lint-action@v9
+        if: matrix.os == 'ubuntu-24.04'
         with:
           # golangci-lint refuses modules that target a newer Go than the one
           # it was built with. go.mod targets go 1.26.0; v2.11.4 is built with
@@ -47,7 +64,8 @@ jobs:
   client-js:
     # @wirefan/client unit tests plus the end-to-end suite against a real
     # server binary built from this commit (WIREFAN_BIN), so a protocol
-    # change that breaks the client fails here, not in a user's browser.
+    # change that breaks the client fails here, not in a user's browser. The
+    # demo page is opened in the Chrome that comes with the runner image.
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -69,6 +87,14 @@ jobs:
       - run: npm test
         env:
           WIREFAN_BIN: ${{ runner.temp }}/wirefan
+          WIREFAN_BROWSER_TEST: '1'
+      - name: Upload the browser traces of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: demo-page-traces
+          path: clients/js/test-results
+          if-no-files-found: ignore
       - name: Vendored demo client matches the package build
         run: |
           npm run vendor:web
@@ -93,12 +119,137 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: clients/js/package-lock.json
+      - name: shellcheck
+        # Here and not in check.sh, because the runner has it and other machines
+        # may not. Only warnings and errors count, so a newer version on the
+        # runner can't fail this over style. egress-guard has no .sh ending, so
+        # it is listed by name.
+        run: shellcheck -S warning scripts/*.sh deploy/*.sh deploy/demo/egress-guard .claude/hooks/on-stop.sh
       - run: bash scripts/check.sh
+
+  systemd-unit:
+    # Runs wirefan under deploy/wirefan.service on the Ubuntu release that
+    # provision.sh sets up. The runner is a full VM, so systemd applies the
+    # whole sandbox, which a container can't show. The steps stay inline, not in
+    # a script, because they add a system user and a service. provision.sh
+    # itself is left out: it downloads Caddy, and a failed download would block
+    # every merge.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        # Named, because only then does a failure inside a pipe fail the step.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install wirefan the way provision.sh does
+        run: |
+          go build -o "$RUNNER_TEMP/" ./cmd/wirefan ./cmd/loadtest
+          sudo useradd --system --no-create-home --home-dir /var/lib/wirefan \
+            --shell /usr/sbin/nologin wirefan
+          sudo install -m 0755 -o root -g root "$RUNNER_TEMP/wirefan" /usr/local/bin/wirefan
+      - name: Security score of the unit on main, then of this one
+        # docs/DEPLOY.md section 5 has the scores. The threshold is this unit's
+        # score times ten, so a worse score fails the job.
+        run: |
+          install_unit() {
+            sed 's/wirefan\.example\.com/localhost/g' | sudo tee /etc/systemd/system/wirefan.service > /dev/null
+            sudo systemctl daemon-reload
+          }
+          systemd-analyze --version
+          git fetch --depth=1 origin main
+          git show FETCH_HEAD:deploy/wirefan.service | install_unit
+          systemd-analyze security wirefan.service
+          install_unit < deploy/wirefan.service
+          systemd-analyze security --threshold=13 wirefan.service
+      - name: Make a blocked system call kill the server
+        # The unit makes such a call fail with EPERM, and wirefan could carry on
+        # without anyone noticing.
+        run: |
+          sudo mkdir /etc/systemd/system/wirefan.service.d
+          printf '[Service]\nSystemCallErrorNumber=kill\n' |
+            sudo tee /etc/systemd/system/wirefan.service.d/kill.conf
+          sudo systemctl daemon-reload
+          systemctl show -p DropInPaths wirefan
+      - name: Run it under load, on the directory provision.sh makes and on none
+        run: |
+          admin=http://127.0.0.1:6060
+          # Retries, because systemctl returns before wirefan listens.
+          request() { curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$@"; }
+          expect() {
+            echo "$1: $2"
+            [ "$2" = "$3" ] || { echo "$1 should be $3" >&2; exit 1; }
+          }
+          try_unit() {
+            sudo systemctl start wirefan
+            request http://127.0.0.1:8080/v1/health
+            echo
+            expect "state directory" "$(stat -c '%U:%G %a' /var/lib/wirefan)" "wirefan:wirefan 700"
+            auth="Authorization: Bearer $(sudo cat /var/lib/wirefan/admin.token)"
+            key=$(request -H "$auth" -d '{"name":"ci"}' "$admin/v1/keys" | jq -re .id)
+            "$RUNNER_TEMP/loadtest" --addr=ws://127.0.0.1:8080 --key="$key" \
+              --conns=50 --channels=5 --rate=2 --dur=10s --rampup=1s
+            # It needs /proc/stat, which ProcSubset=pid would hide.
+            expect "start time metrics" "$(request "$admin/metrics" | grep -c '^process_start_time_seconds')" 1
+            expect "automatic restarts" "$(systemctl show -p NRestarts --value wirefan)" 0
+
+            sudo systemctl restart wirefan
+            echo "key is still listed after a restart:"
+            request -H "$auth" "$admin/v1/keys" | jq -e --arg key "$key" 'any(.[]; .id == $key)'
+            request -H "$auth" -X DELETE "$admin/v1/keys/$key"
+            sudo systemctl stop wirefan
+            expect "automatic restarts" "$(systemctl show -p NRestarts --value wirefan)" 0
+          }
+          sudo install -d -o wirefan -g wirefan -m 0700 /var/lib/wirefan
+          try_unit
+          sudo rm -r /var/lib/wirefan
+          try_unit
+          sudo journalctl --sync
+          log=$(sudo journalctl -u wirefan)
+          if grep 'status=31/SYS' <<< "$log"; then
+            echo "the filter blocked a system call" >&2
+            exit 1
+          fi
+      - name: Roll back an upgrade that left a link in place of the database
+        # deploy.sh copies the database back as root, into a directory that
+        # wirefan can write to. This new version never answers the health check,
+        # and it plants a link and a directory there, as somebody who has broken
+        # into wirefan could.
+        run: |
+          admin=http://127.0.0.1:6060
+          request() { curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$@"; }
+          sudo systemctl start wirefan
+          auth="Authorization: Bearer $(sudo cat /var/lib/wirefan/admin.token)"
+          key=$(request -H "$auth" -d '{"name":"ci"}' "$admin/v1/keys" | jq -re .id)
+          echo untouched | sudo tee /etc/outside
+          cat > "$RUNNER_TEMP/broken" <<'EOF'
+          #!/bin/sh
+          ln -sf /etc/outside /var/lib/wirefan/wirefan.db
+          mkdir -p /var/lib/wirefan/wirefan.db-wal
+          exec sleep infinity
+          EOF
+          digest=$(sha256sum "$RUNNER_TEMP/broken" | cut -d' ' -f1)
+          if sudo deploy/deploy.sh "$RUNNER_TEMP/broken" "$digest"; then
+            echo "deploy.sh kept a version that never answered" >&2
+            exit 1
+          fi
+          stat -c '%n belongs to %U' /etc/outside
+          [ "$(cat /etc/outside)" = untouched ]
+          echo "key is still listed after the rollback:"
+          request -H "$auth" "$admin/v1/keys" | jq -e --arg key "$key" 'any(.[]; .id == $key)'
+      - name: Logs of a failed run
+        # For a blocked system call the kernel logs its number.
+        if: failure()
+        run: |
+          sudo journalctl -u wirefan
+          sudo journalctl -k | grep type=1326
 
   check:
     # The job the branch rules require. A skipped job counts as passed, so this
     # one always runs, and it fails unless every job above passed.
-    needs: [build, vuln, client-js, check-script]
+    needs: [build, vuln, client-js, check-script, systemd-unit]
     if: always()
     runs-on: ubuntu-latest
     steps:

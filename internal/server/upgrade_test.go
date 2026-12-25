@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/EthanY33/wirefan/internal/auth"
@@ -91,6 +92,55 @@ func TestParseTrustedProxies(t *testing.T) {
 		if len(got) != tt.want {
 			t.Errorf("parseTrustedProxies(%q) = %d prefixes, want %d", tt.in, len(got), tt.want)
 		}
+	}
+}
+
+// TestTrustedProxiesWarnsOnBadEntry: an entry that is neither a CIDR nor an
+// IP address used to vanish without a word, and behind the proxy it was meant
+// to name, the per-IP cap then counted every client as one, as would the limit
+// WIREFAN_KEY_IP_RATE sets. Building the server must name each such entry in
+// one warning, keep the good entries next to it, and stay quiet about a list
+// that is fine.
+func TestTrustedProxiesWarnsOnBadEntry(t *testing.T) {
+	cases := []struct {
+		name, env string
+		trusted   int
+		warned    []string // the entry as each warning shows it, in order
+	}{
+		{"unset", "", 0, nil},
+		{"valid list", "127.0.0.1, 10.0.0.0/8,2001:db8::/32,::1", 4, nil},
+		{"trailing comma", "127.0.0.1,", 1, nil},
+		{"typo between good entries", "10.0.0.0/8,172.17.0.0/33,::1", 2, []string{`entry=172.17.0.0/33`}},
+		// docker run --env-file keeps the quotes as part of the value.
+		{"quoted CIDR", `"172.17.0.0/16"`, 0, []string{`entry="\"172.17.0.0/16\""`}},
+		{"quoted list", `"10.0.0.0/8,192.168.0.0/16"`, 0, []string{`entry="\"10.0.0.0/8"`, `entry="192.168.0.0/16\""`}},
+		{"line break", "bogus\nlevel=ERROR msg=forged", 0, []string{`entry="bogus?level=ERROR msg=forged"`}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("WIREFAN_IP_CAP", "")
+			t.Setenv("WIREFAN_TRUSTED_PROXIES", c.env)
+			logs := captureLogs(t)
+			h := NewUpgradeHandler(UpgradeDeps{})
+
+			if len(h.trustedProxies) != c.trusted {
+				t.Errorf("%d trusted prefixes, want %d", len(h.trustedProxies), c.trusted)
+			}
+			var lines []string
+			if out := strings.TrimSpace(logs.String()); out != "" {
+				lines = strings.Split(out, "\n")
+			}
+			if len(lines) != len(c.warned) {
+				t.Fatalf("%d log lines, want %d; log output: %q", len(lines), len(c.warned), lines)
+			}
+			for i, entry := range c.warned {
+				for _, want := range []string{"level=WARN", "WIREFAN_TRUSTED_PROXIES", entry, "per-IP cap", "WIREFAN_KEY_IP_RATE"} {
+					if !strings.Contains(lines[i], want) {
+						t.Errorf("warning %d does not contain %s: %s", i, want, lines[i])
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -363,6 +413,76 @@ func TestIPCapKeysIPv6By64(t *testing.T) {
 	mustCap("::ffff:203.0.113.5", "the IPv4-mapped form of a capped IPv4 address")
 }
 
+// TestKeyIPLimitCountsIPv6By64 proves the limit on what one client address may
+// use of an API key's budget tells clients apart the way the per-IP connection
+// cap does (TestIPCapKeysIPv6By64): an IPv6 client by its /64, an IPv4 client
+// by its full address.
+func TestKeyIPLimitCountsIPv6By64(t *testing.T) {
+	t.Setenv("WIREFAN_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
+	ctx := context.Background()
+	s := store.NewMemory()
+	secret, _ := auth.GenerateSecret()
+	k, _ := s.CreateKey(ctx, "t", auth.HashSecret(secret))
+	rl := ratelimit.New(100, 200, time.Hour)
+	t.Cleanup(rl.Close)
+	// One request for each address, and never another.
+	perAddress := ratelimit.New(0, 1, time.Hour)
+	t.Cleanup(perAddress.Close)
+	srv := httptest.NewServer(NewUpgradeHandler(UpgradeDeps{
+		Store:          s,
+		AllowedOrigins: []string{"*"},
+		Registry:       registry.NewSyncMap(),
+		SigningSecret:  "test-signing-secret",
+		Fanout:         fanout.NewPerConn(),
+		RateLimit:      rl,
+		KeyIPLimit:     perAddress,
+		Policy:         conn.PolicyDisconnect{},
+		Hub:            hub.New(),
+	}))
+	t.Cleanup(srv.Close)
+	wsURL := strings.Replace(srv.URL, "http", "ws", 1) + "/v1/connect?key=" + k.ID
+
+	// subscribeFrom opens a socket that claims to come from client and returns
+	// the reply to its first request.
+	subscribeFrom := func(client string) string {
+		t.Helper()
+		hdr := http.Header{}
+		hdr.Set("X-Forwarded-For", client)
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+		if err != nil {
+			t.Fatalf("dial from %s: %v", client, err)
+		}
+		defer func() { _ = c.CloseNow() }()
+		if _, _, err := c.Read(ctx); err != nil { // connected hello
+			t.Fatalf("hello from %s: %v", client, err)
+		}
+		if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","channel":"public-x"}`)); err != nil {
+			t.Fatalf("subscribe from %s: %v", client, err)
+		}
+		_, reply, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("reply to %s: %v", client, err)
+		}
+		return string(reply)
+	}
+
+	const allowed = `"type":"subscribed"`
+	const refused = `"message":"too many requests from this address for this API key"`
+	for _, tc := range []struct{ client, who, want string }{
+		{"2001:db8:1:2::1", "first IPv6 client", allowed},
+		{"2001:db8:1:2:ffff:ffff:ffff:9", "another address in the same /64", refused},
+		{"2001:db8:1:3::1", "a different /64", allowed},
+		{"203.0.113.5", "first IPv4 client", allowed},
+		{"203.0.113.6", "an IPv4 neighbor", allowed},
+		{"203.0.113.5", "the same IPv4 address again", refused},
+		{"::ffff:203.0.113.5", "the IPv4-mapped form of the same address", refused},
+	} {
+		if got := subscribeFrom(tc.client); !strings.Contains(got, tc.want) {
+			t.Errorf("%s (%s): got %s, want %s", tc.who, tc.client, got, tc.want)
+		}
+	}
+}
+
 func TestIPCapKey(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"203.0.113.5", "203.0.113.5"},
@@ -386,6 +506,43 @@ func mustPrefix(t *testing.T, s string) netip.Prefix {
 		t.Fatalf("ParsePrefix(%q): %v", s, err)
 	}
 	return p
+}
+
+// TestFailedUpgradesCannotFloodLog: the id of a key is public in a web page, and
+// whoever has it can make upgrades fail as fast as they like. Each one used to
+// write a warning. journald drops what a service logs above a rate, so a flood of
+// them cost the audit lines that came in between. A server that keeps refusing
+// upgrades still has to say so.
+func TestFailedUpgradesCannotFloodLog(t *testing.T) {
+	logs := captureLogs(t)
+	s := store.NewMemory()
+	k, err := s.CreateKey(context.Background(), "t", "no-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The clock in here is fake and stands still while the requests are served.
+	synctest.Test(t, func(t *testing.T) {
+		h := NewUpgradeHandler(newUpgradeDeps(t, s, nil, hub.New()))
+		warnings := func(requests int) int {
+			t.Helper()
+			before := strings.Count(logs.String(), "ws upgrade failed")
+			for i := 0; i < requests; i++ {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/connect?key="+k.ID, nil))
+				if rec.Code != http.StatusUpgradeRequired {
+					t.Fatalf("a plain GET got status %d, want %d", rec.Code, http.StatusUpgradeRequired)
+				}
+			}
+			return strings.Count(logs.String(), "ws upgrade failed") - before
+		}
+		if n := warnings(1000); n != 10 {
+			t.Errorf("1000 failed upgrades wrote %d warnings, want 10", n)
+		}
+		time.Sleep(time.Second)
+		if n := warnings(1000); n != 1 {
+			t.Errorf("1000 more a second later wrote %d warnings, want 1", n)
+		}
+	})
 }
 
 // TestUpgradeRefusedWhileDraining: once shutdown starts, new upgrades get a

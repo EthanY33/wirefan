@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,19 +57,54 @@ func versionLine() string {
 // wires together before handing deps to server.New.
 type appConfig struct {
 	srv         server.Config
-	store       string // "sqlite" | "memory"
-	dbPath      string // sqlite file path; empty means <state-dir>/wirefan.db
-	registry    string // "sync-map" | "sharded"
-	fanout      string // "per-conn" | "sharded"
-	showVersion bool   // --version: print versionLine and exit
+	logLevel    string      // a key of logLevels
+	logFormat   string      // "text" | "json"
+	store       string      // "sqlite" | "memory"
+	dbPath      string      // sqlite file path; empty means <state-dir>/wirefan.db
+	registry    string      // "sync-map" | "sharded"
+	fanout      string      // "per-conn" | "sharded"
+	policy      string      // "disconnect" | "drop-oldest" | "drop-newest"; empty means "disconnect"
+	limits      conn.Limits // a field that is 0 means its default
+	showVersion bool        // --version: print versionLine and exit
 }
+
+// commandHelp follows the server's flags in what --help prints.
+const commandHelp = `
+Commands, each with its own --help:
+  wirefan db       back up or check the key database
+  wirefan keys     create, list or revoke API keys
+  wirefan tail     print what is published to a channel
+  wirefan publish  publish a message to a channel
+`
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	// Only a first argument that is exactly the name of a command runs one.
+	// Every other command line goes to the server's flags.
+	//
+	// A command ignores SIGPIPE. Otherwise Go ends it as soon as it writes to a
+	// pipe that nobody reads any more, before it can say what it did not print.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "db":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(dbCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		case "keys":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(keysCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		case "tail":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(tailCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		case "publish":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(publishCommand(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+		}
+	}
 	cfg, err := parseFlags(os.Args[1:])
 	if errors.Is(err, flag.ErrHelp) {
-		// The flag package already printed usage; asking for help is not a failure.
+		// The flag package already printed the flags; asking for help is not a failure.
+		fmt.Fprint(os.Stderr, commandHelp)
 		return
 	}
 	if err != nil {
@@ -78,11 +115,37 @@ func main() {
 		fmt.Println(versionLine())
 		return
 	}
+	setupLogging(os.Stderr, cfg)
 	slog.Info("wirefan starting", "version", buildVersion(), "go", runtime.Version())
 	if err := run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
+}
+
+// logLevels holds the values --log-level takes.
+var logLevels = map[string]slog.Level{
+	"debug": slog.LevelDebug,
+	"info":  slog.LevelInfo,
+	"warn":  slog.LevelWarn,
+	"error": slog.LevelError,
+}
+
+// setupLogging applies --log-level and --log-format to everything the process
+// logs. Text leaves Go's default handler in place and only moves its level, so
+// lines keep the shape they had before the flags existed. JSON goes to w.
+func setupLogging(w io.Writer, cfg appConfig) {
+	level := logLevels[cfg.logLevel]
+	if cfg.logFormat == "text" {
+		slog.SetLogLoggerLevel(level)
+		return
+	}
+	// SetDefault also routes what the log package prints through the handler.
+	// That is net/http reporting a failed Accept or a handler that panicked, so
+	// log it as an error. As info, the default, --log-level=warn would hide
+	// those lines, and in text it does not.
+	slog.SetLogLoggerLevel(slog.LevelError)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})))
 }
 
 // openStore selects the key store per --store. SQLite is the default so
@@ -97,11 +160,7 @@ func openStore(cfg appConfig) (store.Store, error) {
 	case "sqlite":
 		p := cfg.dbPath
 		if p == "" {
-			dir, err := ensureStateDir()
-			if err != nil {
-				return nil, err
-			}
-			p = filepath.Join(dir, "wirefan.db")
+			p = defaultDBPath()
 		}
 		abs, err := filepath.Abs(p)
 		if err != nil {
@@ -144,6 +203,55 @@ func newFanout(kind string) (fanout.Fanout, error) {
 	}
 }
 
+// newPolicy selects what happens to a client that falls behind, per
+// --slow-consumer-policy. Only PolicyDisconnect tells the client that it missed
+// something, so it is the default, also for an appConfig that names no policy.
+func newPolicy(kind string) (conn.Policy, error) {
+	switch kind {
+	case "", "disconnect":
+		return conn.PolicyDisconnect{}, nil
+	case "drop-oldest":
+		return conn.PolicyDropOldest{}, nil
+	case "drop-newest":
+		return conn.PolicyDropNewest{}, nil
+	default:
+		return nil, errors.New("unknown slow-consumer policy: " + kind)
+	}
+}
+
+// parseKeyIPLimit reads the limit on how much of one API key's budget a single
+// client address may use: requests per second from WIREFAN_KEY_IP_RATE and the
+// burst from WIREFAN_KEY_IP_BURST. A rate of 0 means no limit, which is the
+// default. Like WIREFAN_IP_CAP, a bad value is a warning and never stops the
+// server: a bad rate leaves the limit off, and a bad burst counts as unset,
+// which means twice the rate.
+func parseKeyIPLimit(rawRate, rawBurst string) (rate, burst int) {
+	rawRate, rawBurst = strings.TrimSpace(rawRate), strings.TrimSpace(rawBurst)
+	if rawRate == "" {
+		if rawBurst != "" {
+			slog.Warn("WIREFAN_KEY_IP_BURST does nothing without WIREFAN_KEY_IP_RATE", "value", rawBurst)
+		}
+		return 0, 0
+	}
+	// 31 bits, so that twice the rate fits in an int on a 32-bit platform too.
+	n, err := strconv.ParseInt(rawRate, 10, 31)
+	if err != nil || n <= 0 {
+		slog.Warn("invalid WIREFAN_KEY_IP_RATE, not limiting client addresses", "value", rawRate)
+		return 0, 0
+	}
+	rate = int(n)
+	burst = 2 * rate
+	if rawBurst != "" {
+		n, err := strconv.ParseInt(rawBurst, 10, 31)
+		if err != nil || n <= 0 {
+			slog.Warn("invalid WIREFAN_KEY_IP_BURST, using twice the rate", "value", rawBurst, "burst", burst)
+			return rate, burst
+		}
+		burst = int(n)
+	}
+	return rate, burst
+}
+
 func run(ctx context.Context, cfg appConfig) error {
 	st, err := openStore(cfg)
 	if err != nil {
@@ -162,6 +270,10 @@ func run(ctx context.Context, cfg appConfig) error {
 	if err != nil {
 		return err
 	}
+	policy, err := newPolicy(cfg.policy)
+	if err != nil {
+		return err
+	}
 	fan, err := newFanout(cfg.fanout)
 	if err != nil {
 		return err
@@ -169,8 +281,16 @@ func run(ctx context.Context, cfg appConfig) error {
 	// server.Run closes the fanout on graceful shutdown; this defer covers
 	// early-error returns before Run starts. Close is idempotent.
 	defer func() { _ = fan.Close() }()
-	rl := ratelimit.New(100, 200, time.Hour)
+	limits := cfg.limits.WithDefaults()
+	rl := ratelimit.New(limits.KeyRate, limits.KeyBurst, time.Hour)
 	defer rl.Close()
+	// Off, and nil, unless the operator set it. Client addresses come and go
+	// far more than keys do, so an idle one is forgotten sooner.
+	var keyIPLimit *ratelimit.Limiter
+	if rate, burst := parseKeyIPLimit(os.Getenv("WIREFAN_KEY_IP_RATE"), os.Getenv("WIREFAN_KEY_IP_BURST")); rate > 0 {
+		keyIPLimit = ratelimit.New(rate, burst, 10*time.Minute)
+		defer keyIPLimit.Close()
+	}
 	h := hub.New()
 	s := server.New(cfg.srv, server.Deps{
 		Store:         st,
@@ -179,8 +299,10 @@ func run(ctx context.Context, cfg appConfig) error {
 		SigningSecret: signingSecret,
 		Fanout:        fan,
 		RateLimit:     rl,
-		Policy:        conn.PolicyDisconnect{},
+		KeyIPLimit:    keyIPLimit,
+		Policy:        policy,
 		Hub:           h,
+		Limits:        limits,
 	})
 	// Stats publisher: emits live gauges on the _wirefan-stats channel.
 	// Every value, channel count included, comes from the same collectors
@@ -210,27 +332,14 @@ func run(ctx context.Context, cfg appConfig) error {
 // freshly-generated token at slog.Info on every boot, which leaked it to
 // journald / container stdout / log aggregators.
 func resolveAdminToken() (string, error) {
-	if t := os.Getenv("WIREFAN_ADMIN_TOKEN"); t != "" {
-		return t, nil
+	t, tokenPath, err := findAdminToken(stateDirPath())
+	if err != nil || t != "" {
+		return t, err
 	}
-	stateDir, err := ensureStateDir()
-	if err != nil {
+	if _, err := ensureStateDir(); err != nil {
 		return "", err
 	}
-	tokenPath := filepath.Join(stateDir, "admin.token")
-	if data, err := os.ReadFile(tokenPath); err == nil {
-		t := string(data)
-		// Trim trailing newline if the file was hand-edited.
-		for len(t) > 0 && (t[len(t)-1] == '\n' || t[len(t)-1] == '\r' || t[len(t)-1] == ' ') {
-			t = t[:len(t)-1]
-		}
-		if t != "" {
-			return t, nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	t, err := auth.GenerateSecret()
+	t, err = auth.GenerateSecret()
 	if err != nil {
 		return "", err
 	}
@@ -241,14 +350,40 @@ func resolveAdminToken() (string, error) {
 	return t, nil
 }
 
-// ensureStateDir resolves the state directory ($WIREFAN_STATE_DIR, falling
-// back to ./var) and creates it with 0700 so only the service user can read
-// the admin token and key database it will contain.
-func ensureStateDir() (string, error) {
-	dir := os.Getenv("WIREFAN_STATE_DIR")
-	if dir == "" {
-		dir = "var"
+// findAdminToken is the half of resolveAdminToken that only reads, for
+// `wirefan keys` to share. source says where the token is from. When there is
+// no token yet, token is empty and source is the file that would hold it.
+func findAdminToken(stateDir string) (token, source string, err error) {
+	if t := os.Getenv("WIREFAN_ADMIN_TOKEN"); t != "" {
+		return t, "$WIREFAN_ADMIN_TOKEN", nil
 	}
+	source = filepath.Join(stateDir, "admin.token")
+	data, err := os.ReadFile(source)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", source, err
+	}
+	// Trim trailing newline if the file was hand-edited.
+	return strings.TrimRight(string(data), "\n\r "), source, nil
+}
+
+// stateDirPath is the state directory: $WIREFAN_STATE_DIR, falling back to
+// ./var. It may not exist yet.
+func stateDirPath() string {
+	if dir := os.Getenv("WIREFAN_STATE_DIR"); dir != "" {
+		return dir
+	}
+	return "var"
+}
+
+// defaultDBPath is the key database when --db-path does not name one.
+func defaultDBPath() string {
+	return filepath.Join(stateDirPath(), "wirefan.db")
+}
+
+// ensureStateDir creates the state directory with 0700 so only the service
+// user can read the admin token and key database it will contain.
+func ensureStateDir() (string, error) {
+	dir := stateDirPath()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
@@ -263,16 +398,40 @@ func ensureStateDir() (string, error) {
 // --allowed-origins is required: refusing to start when an entry matches
 // every origin ("*", "**", "https://*", ...) outside --dev makes "skip origin check" an explicit choice rather than the
 // silent default it used to be.
+//
+// The resource limits default to what 1.0 had built in. docs/DEPLOY.md,
+// "Tuning limits", says what raising each one costs.
 func parseFlags(args []string) (appConfig, error) {
 	fs := flag.NewFlagSet("wirefan", flag.ContinueOnError)
-	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/health, static client)")
+	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/publish, /v1/health, /v1/ready, static client)")
 	adminAddr := fs.String("admin-addr", "127.0.0.1:6060", "admin listener address (/metrics, /debug/pprof/*, /v1/keys); empty disables")
 	origins := fs.String("allowed-origins", "", "comma-separated WebSocket Origin allowlist (e.g. https://example.com,https://staging.example.com); patterns that match every origin, such as '*', are rejected outside --dev")
 	dev := fs.Bool("dev", false, "developer mode: permits --allowed-origins=*")
+	logLevel := fs.String("log-level", "info", "lowest level to log: debug, info, warn or error")
+	logFormat := fs.String("log-format", "text", "log line format on stderr: text or json (one object per line)")
 	storeKind := fs.String("store", "sqlite", "key store backend: sqlite (persistent, default) or memory (wiped on restart)")
 	dbPath := fs.String("db-path", "", "sqlite database file (default <state-dir>/wirefan.db; state dir is $WIREFAN_STATE_DIR or ./var)")
 	registryKind := fs.String("registry", "sync-map", "channel registry implementation: sync-map or sharded")
 	fanoutKind := fs.String("fanout", "per-conn", "fanout implementation: per-conn or sharded (worker pool sized to GOMAXPROCS)")
+	policyKind := fs.String("slow-consumer-policy", "disconnect", "what happens to a client that falls behind: disconnect closes it, drop-oldest and drop-newest keep it connected and drop messages without telling it")
+	limits := conn.Limits{}.WithDefaults()
+	limitFlags := []struct {
+		name     string
+		value    *int
+		min, max int
+		usage    string
+	}{
+		{"key-rate", &limits.KeyRate, 1, 1_000_000, "publishes, subscribes and unsubscribes per second for one API key, all its connections and /v1/publish together"},
+		{"key-burst", &limits.KeyBurst, 1, 4096, "publishes, subscribes and unsubscribes one API key may send at once"},
+		{"conn-publish-rate", &limits.ConnPublishRate, 1, 1_000_000, "publishes per second for one connection"},
+		{"conn-publish-burst", &limits.ConnPublishBurst, 1, 4096, "how many publishes one connection may send at once"},
+		{"max-channels-per-conn", &limits.MaxChannelsPerConn, 1, 4096, "channels one connection may be subscribed to"},
+		{"max-subscribers-per-channel", &limits.MaxSubscribersPerChannel, 1, 1_000_000, "connections that may be subscribed to one channel"},
+		{"max-frame-bytes", &limits.MaxFrameBytes, 1024, 1 << 20, "size in bytes of the largest message a client may send, and of the largest /v1/publish body"},
+	}
+	for _, f := range limitFlags {
+		fs.IntVar(f.value, f.name, *f.value, fmt.Sprintf("%s, %d to %d", f.usage, f.min, f.max))
+	}
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return appConfig{}, err
@@ -283,6 +442,12 @@ func parseFlags(args []string) (appConfig, error) {
 	if *showVersion {
 		return appConfig{showVersion: true}, nil
 	}
+	if _, ok := logLevels[*logLevel]; !ok {
+		return appConfig{}, errors.New("--log-level must be debug, info, warn or error")
+	}
+	if *logFormat != "text" && *logFormat != "json" {
+		return appConfig{}, errors.New("--log-format must be text or json")
+	}
 	if *storeKind != "sqlite" && *storeKind != "memory" {
 		return appConfig{}, errors.New("--store must be sqlite or memory")
 	}
@@ -291,6 +456,14 @@ func parseFlags(args []string) (appConfig, error) {
 	}
 	if *fanoutKind != "per-conn" && *fanoutKind != "sharded" {
 		return appConfig{}, errors.New("--fanout must be per-conn or sharded")
+	}
+	if *policyKind != "disconnect" && *policyKind != "drop-oldest" && *policyKind != "drop-newest" {
+		return appConfig{}, errors.New("--slow-consumer-policy must be disconnect, drop-oldest or drop-newest")
+	}
+	for _, f := range limitFlags {
+		if *f.value < f.min || *f.value > f.max {
+			return appConfig{}, fmt.Errorf("--%s must be from %d to %d, not %d", f.name, f.min, f.max, *f.value)
+		}
 	}
 	if *origins == "" {
 		return appConfig{}, errors.New("--allowed-origins is required (use --allowed-origins=https://your.host or pass --dev with --allowed-origins=*)")
@@ -344,9 +517,14 @@ func parseFlags(args []string) (appConfig, error) {
 			AdminAddr:      *adminAddr,
 			AllowedOrigins: cleaned,
 		},
+		logLevel:  *logLevel,
+		logFormat: *logFormat,
+
 		store:    *storeKind,
 		dbPath:   *dbPath,
 		registry: *registryKind,
 		fanout:   *fanoutKind,
+		policy:   *policyKind,
+		limits:   limits,
 	}, nil
 }

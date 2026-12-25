@@ -113,7 +113,6 @@ function pickChannel(raw) {
 let client = null;            // WirefanClient while connecting, live or reconnecting
 let connState = 'idle';       // idle | connecting | live | reconnecting | closed | error | badkey
 let connDetail = null;
-let dialHint = null;          // what the /v1/connect probe learned about a failing first dial
 let mySid = null;
 let demoSubscribed = false;
 let statsSubscribed = false;
@@ -170,7 +169,6 @@ function node(tag, cls, text) {
 }
 function plural(n, word) { return `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`; }
 function describe(e) {
-  if (e instanceof WirefanError) return e.code ? `${e.code}: ${e.message}` : e.message;
   return String((e && e.message) || e);
 }
 const ms = (v) => Math.max(1, Math.round(v));
@@ -337,10 +335,10 @@ async function connect(key) {
   if (client) dropClient();
   userClosed = false;
   activeKey = key;
-  dialHint = null;
   statsState = 'waiting';
   clearTimeout(statsRetryTimer);
   let everConnected = false;
+  let lastHint; // why the server refused the last dials, when it said so
   const c = new WirefanClient({
     url: location.origin,
     key,
@@ -348,6 +346,9 @@ async function connect(key) {
     // "could not reach" state instead of retrying forever.
     reconnect: { maxAttempts: MAX_ATTEMPTS },
     webSocket: TapSocket,
+    // Off by default for an injected WebSocket. Without it the page could not
+    // tell a revoked key from a server that is down.
+    fetch: window.fetch,
   });
   client = c;
   els.kvEndpoint.textContent = endpointFor(key);
@@ -361,7 +362,6 @@ async function connect(key) {
   c.on('connected', ({ socketId, reconnected }) => {
     if (client !== c) return;
     everConnected = true;
-    dialHint = null;
     mySid = socketId;
     els.kvSocket.textContent = socketId;
     diagram.setMe(short(socketId));
@@ -402,17 +402,11 @@ async function connect(key) {
       bcHello();
     }
   });
-  c.on('reconnecting', ({ attempt, delayMs }) => {
+  c.on('reconnecting', ({ attempt, delayMs, hint }) => {
     if (client !== c) return;
-    if (!everConnected) {
-      // The first dial failed. A WebSocket handshake that fails shows the
-      // page nothing but a close, so ask the server once why (see
-      // diagnoseFirstFailure) while the client keeps retrying.
-      setConnState('connecting', { phase: 'dial', attempt });
-      if (attempt === 1) diagnoseFirstFailure(c, key);
-      return;
-    }
-    setConnState('reconnecting', { attempt, delayMs });
+    lastHint = hint;
+    if (everConnected) setConnState('reconnecting', { attempt, delayMs });
+    else setConnState('connecting', { phase: 'dial', attempt, hint });
   });
   c.on('disconnected', ({ willReconnect, code: closeCode }) => {
     if (client !== c) return;
@@ -431,13 +425,14 @@ async function connect(key) {
     if (client !== c) return;
     client = null;
     resetSession();
-    setConnState(reason === 'exhausted' ? 'closed' : 'idle');
+    if (reason === 'key-revoked' || reason === 'auth-failed') setConnState('badkey');
+    else setConnState(reason === 'exhausted' ? 'closed' : 'idle', { hint: lastHint });
   });
 
   try {
     await c.connect();
   } catch (_) {
-    // "closed" or diagnoseFirstFailure already told the visitor what happened.
+    // "closed" already told the visitor what happened.
     return;
   }
   if (client !== c) return;
@@ -526,33 +521,6 @@ async function subscribeWithRetry(c, channel, handler, onRetry) {
   }
 }
 
-// /v1/connect checks the key before anything else, and a plain GET with a
-// good key gets 426 (it is not an upgrade), so one GET after a failed first
-// dial tells a revoked key (401) from the per-IP cap (429), a 503 or a
-// server that is simply down (no answer). A 503 is either a restarting
-// server (body `draining`) or an unreadable key store (body `key store
-// unavailable`); only the first is named as a restart.
-async function diagnoseFirstFailure(c, key) {
-  let status = 0;
-  let body = '';
-  try {
-    const res = await fetch(`/v1/connect?key=${encodeURIComponent(key)}`, { cache: 'no-store' });
-    status = res.status;
-    body = (await res.text()).trim();
-  } catch (_) { /* network down: the reconnect loop keeps trying */ }
-  if (client !== c || c.state === 'connected') return;
-  if (status === 401) {
-    client = null;
-    c.close();
-    resetSession();
-    setConnState('badkey');
-    return;
-  }
-  if (status === 429) dialHint = 'ipcap';
-  else if (status === 503 && body === 'draining') dialHint = 'draining';
-  if (dialHint) renderOverlay();
-}
-
 // Explicit close: the library never reconnects after this.
 function dropClient() {
   const c = client;
@@ -601,8 +569,9 @@ function onClientError(err) {
   const op = err instanceof WirefanError ? err.op : undefined;
   if (code === 'RATE_LIMITED' || code === 'RATE_LIMITED_CONN') {
     if (!op || op === 'publish') refusePending();
+    // RATE_LIMITED covers the whole key and one address's share of it.
     showNotice(code === 'RATE_LIMITED'
-      ? 'Everyone here shares this demo key and it just hit its rate limit, so the server refused that one. Try again in a moment.'
+      ? 'Everyone here shares this demo key, and it or your network just hit its rate limit, so the server refused that one. Try again in a moment.'
       : 'This tab reached its per-connection limit. Try again in a moment.', 'warn');
     return;
   }
@@ -673,7 +642,7 @@ function renderChrome() {
   let tone = 'live';
   if (!activeKey) { text = 'Offline: no key in this link'; tone = 'off'; }
   else if (connState === 'badkey') { text = 'Offline: key not accepted'; tone = 'off'; }
-  else if (connState === 'closed') { text = 'Offline: server not answering'; tone = 'off'; }
+  else if (connState === 'closed') { text = capped() ? 'Offline: too many connections' : 'Offline: server not answering'; tone = 'off'; }
   else if (connState === 'error') { text = 'Offline: could not join'; tone = 'off'; }
   else if (connState === 'idle') { text = userClosed ? 'Offline: disconnected' : 'Offline'; tone = 'off'; }
   else if (connState === 'reconnecting') { text = 'Connection lost: reconnecting'; tone = 'wait'; }
@@ -748,10 +717,10 @@ function renderOverlay() {
       tone = 'wait';
       title = 'Connecting';
       body = 'Opening a WebSocket to the server.';
-      if (d.phase === 'dial' && dialHint === 'ipcap') {
+      if (d.hint === 'ip-cap') {
         title = 'Too many connections from your network';
         body = 'The server caps open connections per address. Close a few demo tabs and this one will connect.';
-      } else if (d.phase === 'dial' && dialHint === 'draining') {
+      } else if (d.hint === 'draining') {
         title = 'The server is restarting';
         body = 'It should be back in a few seconds. This tab keeps trying.';
       } else if (d.phase === 'dial') {
@@ -777,6 +746,10 @@ function renderOverlay() {
       tone = 'err';
       title = 'Could not reach the server';
       body = `Gave up after ${MAX_ATTEMPTS} attempts. The server may be restarting.`;
+      if (capped()) {
+        title = 'Too many connections from your network';
+        body = `Gave up after ${MAX_ATTEMPTS} attempts. The server caps open connections per address. Close a few demo tabs, then try again.`;
+      }
       actions = [overlayButton('Try again', () => connect(activeKey), 'primary')];
       break;
     case 'error':
@@ -820,6 +793,12 @@ function renderOverlay() {
 // answered this tab yet.
 function serverSilent() {
   return connState === 'connecting' && !!connDetail && connDetail.phase === 'dial';
+}
+
+// The server did answer, and said that this address has too many connections
+// open.
+function capped() {
+  return !!connDetail && connDetail.hint === 'ip-cap';
 }
 
 function othersCount() {
@@ -878,7 +857,9 @@ function renderHint() {
   } else if (connState === 'badkey') {
     text = "Nothing is connected: the server refused this link's key.";
   } else if (connState === 'closed') {
-    text = 'The server stopped answering, so this tab gave up. Try again to reconnect and send pulses.';
+    text = capped()
+      ? 'The server takes no more connections from your network, so this tab gave up. Try again once a few demo tabs are closed.'
+      : 'The server stopped answering, so this tab gave up. Try again to reconnect and send pulses.';
   } else if (connState === 'error') {
     text = `This tab could not join ${ch}. Try again to rejoin and send pulses.`;
   } else {

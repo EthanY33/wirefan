@@ -31,6 +31,15 @@ func setKeepalive(t *testing.T, interval, wait time.Duration) {
 	t.Cleanup(func() { pingInterval, pongWait = oldInterval, oldWait })
 }
 
+// setWriteDeadline shortens writeDeadline for one test. Call it before
+// dialing, as with setKeepalive.
+func setWriteDeadline(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := writeDeadline
+	writeDeadline = d
+	t.Cleanup(func() { writeDeadline = old })
+}
+
 // setCloseHandshakeTimeout shortens closeHandshakeTimeout for one test. Call
 // it before dialing: Run reads it once, when it starts.
 func setCloseHandshakeTimeout(t *testing.T, d time.Duration) {
@@ -77,7 +86,7 @@ func serveRunOn(t *testing.T, h *hub.Hub) (string, <-chan time.Time) {
 // shared by every dialed conn, so a publish on one conn reaches the
 // subscribers on the others (serveRun gives each conn a registry of its
 // own). The limits are the production ones. Each conn gets its own socket id.
-func serveSharedRun(t *testing.T) string {
+func serveSharedRun(t *testing.T, pol Policy) string {
 	t.Helper()
 	reg := registry.NewSyncMap()
 	h := hub.New()
@@ -91,7 +100,7 @@ func serveSharedRun(t *testing.T) string {
 			SigningSecret: "test-signing-secret",
 			Fanout:        fan,
 			RateLimit:     rl,
-			Policy:        PolicyDisconnect{},
+			Policy:        pol,
 			Hub:           h,
 		})
 	}))
@@ -231,7 +240,7 @@ func TestSendQueueDrainsWhilePongPending(t *testing.T) {
 	// The pong wait is far longer than the pong is held back, so the
 	// liveness check cannot be what ends the conn.
 	setKeepalive(t, 600*time.Millisecond, 5*time.Second)
-	wsURL := serveSharedRun(t)
+	wsURL := serveSharedRun(t, PolicyDisconnect{})
 
 	// Raw, because a websocket.Conn answers pings by itself.
 	nc, br := rawDial(t, wsURL)
@@ -304,6 +313,50 @@ func TestSendQueueDrainsWhilePongPending(t *testing.T) {
 		if op == 0x9 {
 			return
 		}
+	}
+}
+
+// TestPingGoesBeforeWaitingMessage: a ping that is due goes out before the next
+// message. Behind that message it could wait longer than the 5 s the library
+// gives it, and a client that was reading all the time was then disconnected for
+// a ping it never got. The pump picks one of the two at random when both are due,
+// so the ping is expected first on about half of the conns.
+func TestPingGoesBeforeWaitingMessage(t *testing.T) {
+	// One P, as on a 1 vCPU host. A ping that has to hurry then always loses.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	setKeepalive(t, 200*time.Millisecond, time.Hour)
+	setWriteDeadline(t, time.Hour)
+
+	clients := make([]*bufio.Reader, 30)
+	for i := range clients {
+		nc, br := rawPipe(t, Limits{})
+		rawSubscribe(t, nc, br, "public-x")
+		// Nobody reads the first event yet, so the second has to wait.
+		for range 2 {
+			if err := writeRawFrame(nc, 0x1, []byte(`{"type":"publish","channel":"public-x"}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		clients[i] = br
+	}
+	time.Sleep(300 * time.Millisecond) // now a ping is due on every conn
+
+	first := 0
+	for _, br := range clients {
+		var ops []byte
+		for range 2 {
+			op, _, err := readRawFrame(br)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ops = append(ops, op)
+		}
+		if bytes.Equal(ops, []byte{0x1, 0x9}) {
+			first++
+		}
+	}
+	if first == 0 {
+		t.Fatalf("on all %d conns the ping that was due went out behind the message that was waiting", len(clients))
 	}
 }
 

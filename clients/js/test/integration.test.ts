@@ -4,121 +4,28 @@
 //   go build -o wirefan.exe ./cmd/wirefan     (repo root; drop .exe elsewhere)
 // or point WIREFAN_BIN at a binary.
 
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { tokenRoute } from "../examples/token-route.mjs";
 import { WirefanClient, WirefanError } from "../src/index.js";
+import { until } from "./fake-ws.js";
+import { readmeAuthorize, readmes, serveTokenRoute } from "./readme.js";
+import { TestServer, binary } from "./server.js";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, "..", "..", "..");
-
-function findBinary(): string | null {
-  const fromEnv = process.env.WIREFAN_BIN;
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
-  for (const name of ["wirefan.exe", "wirefan"]) {
-    const p = join(repoRoot, name);
-    if (existsSync(p)) return p;
-  }
-  return null;
-}
-
-const binary = findBinary();
-const ADMIN_TOKEN = "itest-admin-token";
-// Derive ports from the pid to keep parallel runs from colliding.
-const port = 18100 + (process.pid % 500) * 2;
-const adminPort = port + 1;
-const baseUrl = `http://127.0.0.1:${port}`;
-const adminUrl = `http://127.0.0.1:${adminPort}`;
-
-let proc: ChildProcess | null = null;
-let stateDir: string | null = null;
+// At the default rate a slow machine would earn back the publishes of a burst
+// while it still sends them, and no publish would be refused.
+const server = new TestServer({}, ["--conn-publish-rate=1"]);
+let baseUrl = "";
 let keyId = "";
 let keySecret = "";
-let serverLog = "";
-
-async function waitForHealth(ms = 15_000): Promise<void> {
-  const start = Date.now();
-  for (;;) {
-    try {
-      const res = await fetch(`${baseUrl}/v1/health`);
-      if (res.ok) return;
-    } catch {
-      // not up yet
-    }
-    if (proc && proc.exitCode !== null) {
-      throw new Error(`server exited early (code ${proc.exitCode}):\n${serverLog}`);
-    }
-    if (Date.now() - start > ms) {
-      throw new Error(`server did not become healthy in ${ms}ms:\n${serverLog}`);
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
-
-function startServer(): void {
-  // sqlite store: minted keys must survive the restart in the reconnect test.
-  proc = spawn(
-    binary!,
-    [
-      `--listen=127.0.0.1:${port}`,
-      `--admin-addr=127.0.0.1:${adminPort}`,
-      "--allowed-origins=*",
-      "--dev",
-      "--store=sqlite",
-      `--db-path=${join(stateDir!, "itest.db")}`,
-    ],
-    {
-      env: {
-        ...process.env,
-        WIREFAN_ADMIN_TOKEN: ADMIN_TOKEN,
-        WIREFAN_STATE_DIR: stateDir!,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  proc.stdout?.on("data", (d: Buffer) => (serverLog += d.toString()));
-  proc.stderr?.on("data", (d: Buffer) => (serverLog += d.toString()));
-}
-
-async function stopServer(): Promise<void> {
-  if (proc && proc.exitCode === null) {
-    const p = proc;
-    p.kill();
-    await new Promise<void>((r) => {
-      p.once("exit", () => r());
-      setTimeout(r, 3000);
-    });
-  }
-  proc = null;
-}
 
 describe.skipIf(!binary)("integration: real wirefan server", () => {
   beforeAll(async () => {
-    stateDir = mkdtempSync(join(tmpdir(), "wirefan-itest-"));
-    startServer();
-    await waitForHealth();
+    await server.start();
+    baseUrl = server.url;
+    ({ id: keyId, secret: keySecret } = await server.createKey("itest"));
+  }, 60_000);
 
-    const res = await fetch(`${adminUrl}/v1/keys`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ADMIN_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name: "itest" }),
-    });
-    if (!res.ok) throw new Error(`mint key failed: ${res.status} ${await res.text()}`);
-    const body = (await res.json()) as { id: string; secret: string };
-    keyId = body.id;
-    keySecret = body.secret;
-  }, 30_000);
-
-  afterAll(async () => {
-    await stopServer();
-    if (stateDir) rmSync(stateDir, { recursive: true, force: true });
-  });
+  afterAll(() => server.remove(), 30_000);
 
   it("connects, fans a publish out from one client to another", async () => {
     const a = new WirefanClient({ url: baseUrl, key: keyId, reconnect: false });
@@ -180,6 +87,52 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
     }
   });
 
+  describe.each(readmes)("with the example token route and the callback in %s", (readme) => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    /** A client on a page of an app whose access check always says the same. */
+    function visitor(mayJoin: boolean): WirefanClient {
+      serveTokenRoute(tokenRoute({ url: baseUrl, keyId, keySecret, canJoin: () => mayJoin }));
+      return new WirefanClient({
+        url: baseUrl,
+        key: keyId,
+        reconnect: false,
+        authorize: readmeAuthorize(readme),
+      });
+    }
+
+    it("lets a user into a private channel", async () => {
+      const client = visitor(true);
+      try {
+        await client.connect();
+        let got!: (data: unknown) => void;
+        const received = new Promise<unknown>((resolveEv) => (got = resolveEv));
+        await client.subscribe("private-route", (ev) => got(ev.data));
+        client.publish("private-route", "secret-hello");
+        expect(await received).toBe("secret-hello");
+      } finally {
+        client.close();
+      }
+    });
+
+    it("keeps a user out of a private channel, for a reason the client takes as final", async () => {
+      const client = visitor(false);
+      try {
+        await client.connect();
+        const err = await client.subscribe("private-route").then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect(err).toBeInstanceOf(WirefanError);
+        expect((err as WirefanError).code).toBe("AUTH_FAILED");
+      } finally {
+        client.close();
+      }
+    });
+  });
+
   it("surfaces server rejections as typed WirefanError", async () => {
     const client = new WirefanClient({ url: baseUrl, key: keyId, reconnect: false });
     try {
@@ -192,6 +145,80 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
       expect((err as WirefanError).code).toBe("RESERVED_CHANNEL");
     } finally {
       client.close();
+    }
+  });
+
+  it("answers each publishWithAck() with the id of its event or with its refusal", async () => {
+    const { id: key } = await server.createKey("acks");
+    const client = new WirefanClient({ url: baseUrl, key, reconnect: false });
+    const received: [id: string, data: unknown][] = [];
+    const errors: Error[] = [];
+    client.on("error", (e) => errors.push(e));
+    try {
+      await client.connect();
+      await client.subscribe("itest-acks", (ev) => received.push([ev.id, ev.data]));
+      const id = await client.publishWithAck("itest-acks", "one");
+      await until(() => received.length > 0, "the event", 10_000);
+      expect(received).toEqual([[id, "one"]]);
+
+      // 50 more than one connection may publish at once.
+      received.length = 0;
+      const outcomes = await Promise.allSettled(
+        Array.from({ length: 150 }, (_, n) => client.publishWithAck("itest-acks", n)),
+      );
+      const accepted: typeof received = [];
+      const refused: unknown[] = [];
+      outcomes.forEach((o, n) =>
+        o.status === "fulfilled" ? accepted.push([o.value, n]) : refused.push(o.reason),
+      );
+      await until(() => received.length >= accepted.length, "the events", 10_000);
+      expect(received).toEqual(accepted);
+      expect(refused).not.toEqual([]);
+      for (const err of refused) {
+        expect(err).toMatchObject({ code: "RATE_LIMITED_CONN", op: "publish", channel: "itest-acks" });
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("listens and cannot publish with a key that may only listen", async () => {
+    const { id } = await server.createKey("page", { publish: false, channel_prefixes: ["itest-news"] });
+    const page = new WirefanClient({ url: baseUrl, key: id, reconnect: false });
+    const app = new WirefanClient({ url: baseUrl, key: keyId, reconnect: false });
+    /** Subscribes and resolves with everything received once "real" is there. */
+    const listen = async (client: WirefanClient): Promise<{ received: Promise<unknown[]> }> => {
+      const seen: unknown[] = [];
+      let done!: (events: unknown[]) => void;
+      const received = new Promise<unknown[]>((resolveEv) => (done = resolveEv));
+      await client.connect();
+      await client.subscribe("itest-news-eu", (ev) => {
+        seen.push(ev.data);
+        if (ev.data === "real") done(seen);
+      });
+      return { received };
+    };
+    try {
+      const atPage = await listen(page);
+      const atApp = await listen(app);
+
+      const refused = new Promise<Error>((resolveEv) => page.on("error", resolveEv));
+      page.publish("itest-news-eu", "forged");
+      expect(await refused).toMatchObject({ code: "FORBIDDEN_SCOPE", op: "publish", channel: "itest-news-eu" });
+      app.publish("itest-news-eu", "real");
+      expect(await atPage.received).toEqual(["real"]);
+      expect(await atApp.received).toEqual(["real"]);
+
+      const elsewhere = await page.subscribe("itest-other").then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(elsewhere).toBeInstanceOf(WirefanError);
+      expect((elsewhere as WirefanError).code).toBe("FORBIDDEN_SCOPE");
+    } finally {
+      page.close();
+      app.close();
     }
   });
 
@@ -217,9 +244,8 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
       });
 
       // A real network drop: restart the server. The key survives (sqlite).
-      await stopServer();
-      startServer();
-      await waitForHealth();
+      await server.stop();
+      await server.start();
 
       await reconnected;
       expect(client.socketId).not.toBe(firstSid);
@@ -240,6 +266,48 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
       client.close();
     }
   }, 20_000);
+
+  it("stops for good when its key is revoked, and is refused with that key from then on", async () => {
+    const { id } = await server.createKey("revoked");
+    let dials = 0;
+    const PlatformWebSocket = globalThis.WebSocket;
+    vi.stubGlobal(
+      "WebSocket",
+      class extends PlatformWebSocket {
+        constructor(url: string) {
+          super(url);
+          dials += 1;
+        }
+      },
+    );
+    const options = {
+      url: baseUrl,
+      key: id,
+      reconnect: { initialDelayMs: 10, maxDelayMs: 10, jitter: 0 },
+    };
+    const live = new WirefanClient(options);
+    const late = new WirefanClient(options);
+    try {
+      await live.connect();
+      const closed = new Promise<string>((resolveEv) => {
+        live.on("closed", ({ reason }) => resolveEv(reason));
+      });
+      await server.revokeKey(id);
+      expect(await closed).toBe("key-revoked");
+      await new Promise((r) => setTimeout(r, 200)); // twenty times the retry delay
+      expect(dials).toBe(1);
+
+      // The platform's own WebSocket and fetch, as an app would have them.
+      const reasons: string[] = [];
+      late.on("closed", ({ reason }) => reasons.push(reason));
+      await expect(late.connect()).rejects.toThrow("refused the API key");
+      expect(reasons).toEqual(["auth-failed"]);
+    } finally {
+      live.close();
+      late.close();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 // Always-on canary so a run without the binary still reports why it skipped.

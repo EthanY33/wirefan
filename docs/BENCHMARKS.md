@@ -4,8 +4,10 @@ Every number in the result tables comes from a committed raw file under
 [`results/`](../results/). Each results row links the exact file it was read
 from. Nothing in the tables is estimated or extrapolated; values are rounded
 to the precision shown. The Environment table is different: the Docker, Go
-and host details in it were recorded by hand, and no raw file records them
-or the server's git commit.
+and host details in it were recorded by hand, and no raw file behind these
+tables records them or the server's git commit. The current harness writes
+the server's `--version` line into each raw file, which names the commit and
+the Go version.
 
 ## Environment
 
@@ -32,11 +34,15 @@ frames are now encoded by `marshalFrame` without HTML escaping (the load
 generator's `{"t":<unix ns>}` payload has no characters that were escaped,
 so its frames are byte-identical), that the per-connection publish limit is
 now checked before the per-key one (both still run on every accepted
-publish), and that `readPump` no longer creates a timeout context for each
-read; `hub.Broadcast` and both fanout implementations are unchanged. The Go
-toolchain changed too: `go.mod` named `toolchain go1.26.5` when these runs
-were made and now requires at least go1.26.8, so a 1.0 build has a newer
-compiler, runtime and standard library.
+publish), that every inbound message is checked for valid UTF-8, and that
+`readPump` no longer creates a timeout context for each read;
+`hub.Broadcast` and both fanout implementations are unchanged. Two changes
+made after 1.0 can move these numbers as well: a connection's send queue
+holds 320 frames instead of 64 and counts their bytes, and the server yields
+the CPU after each publish it accepts. The Go toolchain changed too:
+`go.mod` named `toolchain go1.26.5` when these runs were made and now
+requires at least go1.26.8, so a 1.0 build has a newer compiler, runtime and
+standard library.
 
 ## Methodology
 
@@ -124,6 +130,21 @@ subscribers per channel, and why it reads lowest at 5,000 connections,
 the only scale run with a 20 s ramp-up (all other rows used the 5 s
 default; exact invocations are under Reproducing). Rows with different
 ramp-ups are not directly comparable on delivered msg/s.
+
+"Client p50" and "Client p99" run from the timestamp in a publish to the
+moment a subscriber has read the event. `cmd/loadtest` counts every event it
+receives, so `samples` equals `recv` in its `SUMMARY` line. The counts are
+kept in a histogram: a percentile can read up to 0.8% high, never low, and
+the maximum is exact. A publish that is overdue, because the write before it
+blocked or the load generator ran short of CPU, is sent at once and timed
+from when it was due.
+
+The published runs used older code, which skipped the publishes that came due
+while a write was blocked, and could lose latency samples without saying so.
+It lost none in these runs: `samples` equals `recv` in all 43 raw files. Each
+of them also sent at least 99.8% of its scheduled publishes. A run with a
+stalled publisher now reports a higher latency than the older code would
+have, because the stall counts.
 
 "Broadcast mean" is the mean time a
 publish spends in the server's broadcast call: for `per-conn` fanout that
@@ -213,11 +234,57 @@ profiled repetition's numbers are not in the tables). Rendered with
 Raw protobuf profiles: [`results/per-conn-sync-map-c500-cpu.pb.gz`](../results/per-conn-sync-map-c500-cpu.pb.gz),
 [`results/per-conn-sync-map-c500-heap.pb.gz`](../results/per-conn-sync-map-c500-heap.pb.gz).
 
+## Idle connections
+
+An open connection that sends nothing takes about 53 KB of memory, with
+1,000 connections as with 10,000.
+
+| Connections | Memory of the server (RSS) | RSS per connection | Heap in use per connection | Stack in use per connection | Goroutines per connection | Raw file |
+|---|---|---|---|---|---|---|
+| 1,000 | 66 MB | 53,215 bytes | 28,885 bytes | 28,738 bytes | 3 | [`per-conn-sync-map-c1000-idle-rep1.txt`](../results/per-conn-sync-map-c1000-idle-rep1.txt) |
+| 5,000 | 275 MB | 52,429 bytes | 29,611 bytes | 28,705 bytes | 3 | [`per-conn-sync-map-c5000-idle-rep1.txt`](../results/per-conn-sync-map-c5000-idle-rep1.txt) |
+| 10,000 | 549 MB | 53,565 bytes | 31,036 bytes | 28,701 bytes | 3 | [`per-conn-sync-map-c10000-idle-rep1.txt`](../results/per-conn-sync-map-c10000-idle-rep1.txt) |
+
+Measured on 2026-12-25 on a GitHub-hosted runner (Ubuntu 24.04, 4 vCPUs, 16 GB
+of memory, Docker 28.0.4), one run per row, with the server container capped
+at one CPU and 1 GB of memory (`docker run --cpus=1 --memory=1g`). This is
+newer than the build in the Environment table above: each raw file names its
+own.
+
+With `PUBLISHERS=0`, `scripts/bench.sh` measures what an open connection
+costs in memory instead of throughput. Every connection subscribes to a
+channel and then stays open without publishing. The script reads the
+server's own metrics before the load, and again when all connections have
+been open for 10 seconds. Each reading is a `MEMORY` line in the raw file.
+The `IDLE_PER_CONN` line is the difference divided by the number of
+connections: resident memory, heap in use, stack in use and goroutines.
+
+```
+PUBLISHERS=0 CONNS=1000  CHANNELS=100  RAMPUP=10s DURATION=40s KEYS_PER_CONNS=100 MEMORY=1g REPS=1 CELLS=per-conn/sync-map RUN_TAG=-idle bash scripts/bench.sh
+PUBLISHERS=0 CONNS=5000  CHANNELS=500  RAMPUP=20s DURATION=60s KEYS_PER_CONNS=100 MEMORY=1g REPS=1 CELLS=per-conn/sync-map RUN_TAG=-idle bash scripts/bench.sh
+PUBLISHERS=0 CONNS=10000 CHANNELS=1000 RAMPUP=30s DURATION=90s KEYS_PER_CONNS=100 MEMORY=1g REPS=1 CELLS=per-conn/sync-map RUN_TAG=-idle bash scripts/bench.sh
+```
+
+Memory per connection does not depend on how fast the CPU is. Unlike the
+tables above, it can therefore be measured on a busy PC or a shared CI
+runner.
+
+- The result holds for the default send queue of 320 frames, and for wirefan
+  alone. A proxy in front of it holds the same connections, and its memory
+  comes on top.
+- `DURATION` has to outlast `RAMPUP` by well over 10 seconds. Otherwise the
+  connections are never all open for long enough, and the run fails.
+- Keep `KEYS_PER_CONNS` at 100 or less. Every subscribe counts against the
+  rate limit of its API key, which allows a burst of 200.
+- Windows has about 16,000 ports for outgoing connections, so run the largest
+  scale on its own there.
+- Git ignores `results/`. Add a raw file with `git add -f`.
+
 ## Reproducing
 
 ```
 go build -o bin/loadtest ./cmd/loadtest        # bin/loadtest.exe on Windows
-docker build -f deploy/Dockerfile -t wirefan:bench .
+docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 bash scripts/bench.sh                          # defaults: CONNS=1000 CHANNELS=100 RATE=10, all four cells
 ```
 
@@ -237,11 +304,12 @@ CONNS=500  CHANNELS=50  RATE=10  REPS=3 DURATION=30s CELLS="per-conn/sync-map" b
 `scripts/bench.sh` fails hard on any server death, mint failure, dial or
 subscribe failure, mid-run disconnect (publisher or subscriber), server
 error frame, client/server publish-count mismatch, nonzero
-slow-consumer drop counter, or zero-throughput cell. The exact docker
-invocation and key-pool size are recorded in every `results/*.txt`
-file; the drop-counter and GOMAXPROCS lines appear in files produced by
-the current harness, including the four `*-dropcheck-rep1.txt`
-verification files that cover every published scale.
+slow-consumer drop counter, or zero-throughput cell (unless
+`PUBLISHERS=0`). The exact docker invocation and key-pool size are
+recorded in every `results/*.txt` file; the drop-counter and GOMAXPROCS
+lines appear in files produced by the current harness, including the four
+`*-dropcheck-rep1.txt` verification files that cover every published
+scale.
 
 Release binaries are also built for linux/arm64, but no ARM numbers exist
 yet; an ARM row may be added later.

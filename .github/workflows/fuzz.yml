@@ -1,0 +1,46 @@
+# Looks for inputs that break the code reading what clients send. Kept out of
+# the required check job in ci.yml: a random find has to be seen, but must not
+# block a merge that has nothing to do with it. ci.yml still runs every seed.
+# CONTRIBUTING.md says what to do with a find.
+name: fuzz
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - internal/conn/**
+      - internal/auth/**
+      # A Go upgrade can change encoding/json.
+      - go.mod
+      - .github/workflows/fuzz.yml
+permissions:
+  contents: read
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  fuzz:
+    strategy:
+      # A find in one target must not stop the others.
+      fail-fast: false
+      matrix:
+        include:
+          - package: ./internal/conn
+            target: FuzzHandle
+          - package: ./internal/auth
+            target: FuzzVerifyToken
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # With no target of that name, go test -fuzz only prints a warning and passes.
+      - run: go test -list='^${{ matrix.target }}$' ${{ matrix.package }} | grep -x '${{ matrix.target }}'
+      # Go shortens each input that reaches new code, for up to 60 s by default.
+      # That left little of a run this short for trying new ones: it missed a
+      # planted one-byte bug that it finds within 20 s under the 100x limit.
+      - run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=60s -fuzzminimizetime=100x ${{ matrix.package }}
+      - name: Print the failing input
+        # Go writes it to a file that is gone with the runner.
+        if: failure()
+        run: find . -path '*/testdata/fuzz/*' -type f -exec tail -v -n +1 {} +

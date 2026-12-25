@@ -20,8 +20,9 @@ permissions:
   contents: read
 jobs:
   ci:
-    # The full CI suite (build, race tests, lint, govulncheck, client tests
-    # and the vendored-client drift check) must pass on the tagged commit.
+    # The full CI suite (build and race tests on both runners used below, lint,
+    # govulncheck, client tests and the vendored-client drift check) must pass
+    # on the tagged commit.
     uses: ./.github/workflows/ci.yml
 
   build:
@@ -39,8 +40,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      # CI above runs on amd64 only; this is the arm64 race-test pass.
-      - run: go test -race ./...
       - name: Build release binary
         # -X main.version stamps the tag into the binary, so `wirefan
         # --version` and the "wirefan starting" log line name the release.

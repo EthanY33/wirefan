@@ -64,10 +64,10 @@ CREATE TABLE IF NOT EXISTS keys (
 // migrations is the ordered, append-only list of schema steps. Versions must
 // be contiguous starting at 1; validateMigrations enforces this on every
 // open, so a copy-pasted step with an unbumped version fails loudly instead
-// of silently never running. The list currently holds only the baseline:
-// no post-v0.2.0 schema change has been justified yet, and inventing one to
-// exercise the runner would be worse than shipping the honest no-op. The
-// runner itself is exercised against multi-step lists in migrate_test.go.
+// of silently never running. Each new step keeps older binaries from opening
+// the file, so the release that adds one has to say in CHANGELOG.md that going
+// back needs a backup from before it. The runner itself is exercised against
+// synthetic lists in migrate_test.go.
 var migrations = []migration{
 	{
 		version: 1,
@@ -78,6 +78,29 @@ var migrations = []migration{
 			// fresh on an empty database. Both states converge to the
 			// same version-1 schema.
 			_, err := tx.Exec(createKeysTableSQL)
+			return err
+		},
+	},
+	{
+		version: 2,
+		name:    "keys.scopes: what a key may do",
+		apply: func(tx execer) error {
+			// JSON that auth.ParseScopes reads. NULL, which the keys already in
+			// the table get, means full access.
+			_, err := tx.Exec(`ALTER TABLE keys ADD COLUMN scopes TEXT`)
+			return err
+		},
+	},
+	{
+		version: 3,
+		name:    "keys.secret_hash_prev and prev_expires_at: the secret before a rotate",
+		apply: func(tx execer) error {
+			// Both are NULL for a key with one secret. The time is in Unix
+			// milliseconds, like created_at.
+			_, err := tx.Exec(`
+ALTER TABLE keys ADD COLUMN secret_hash_prev TEXT;
+ALTER TABLE keys ADD COLUMN prev_expires_at INTEGER;
+`)
 			return err
 		},
 	},
@@ -150,11 +173,7 @@ func preflight(path string, ms []migration) error {
 	if fi.Size() == 0 {
 		return nil // zero-byte file; SQLite treats it as an empty database
 	}
-	immutable, err := isCleanWALDatabase(path)
-	if err != nil {
-		return err
-	}
-	db, err := sql.Open("sqlite3", readOnlyDSN(path, immutable))
+	db, err := openReadOnly(path)
 	if err != nil {
 		return err
 	}
@@ -163,16 +182,33 @@ func preflight(path string, ms []migration) error {
 	return err
 }
 
+// openReadOnly opens an existing database read-only, with the settings
+// explained at preflight.
+func openReadOnly(path string) (*sql.DB, error) {
+	immutable, err := isCleanWALDatabase(path)
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite3", readOnlyDSN(path, immutable))
+}
+
 // isCleanWALDatabase reports whether path is in WAL mode (header bytes 18
 // and 19, the file format write and read versions, are both 2) and has no
 // -wal beside it, the state its last connection leaves on a clean close.
-// A file too short to hold the header is reported as not WAL, leaving the
-// verdict to SQLite.
+// If path is a symlink, SQLite on Unix keeps the -wal beside the file it
+// points to, so a -wal there counts as well. A file too short to hold the
+// header is reported as not WAL, leaving the verdict to SQLite.
 func isCleanWALDatabase(path string) (bool, error) {
-	if _, err := os.Stat(path + "-wal"); err == nil {
-		return false, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	names := []string{path}
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		names = append(names, target)
+	}
+	for _, name := range names {
+		if _, err := os.Stat(name + "-wal"); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -189,8 +225,8 @@ func isCleanWALDatabase(path string) (bool, error) {
 	return hdr[18] == 2 && hdr[19] == 2, nil
 }
 
-// readOnlyDSN builds the preflight DSN for path, adding immutable=1 when
-// immutable is set. mode=ro is a SQLite URI parameter, and go-sqlite3
+// readOnlyDSN builds the DSN openReadOnly uses for path, adding immutable=1
+// when immutable is set. mode=ro is a SQLite URI parameter, and go-sqlite3
 // passes a DSN through as a URI only when it starts with "file:" (for any
 // other DSN it strips the query before SQLite sees it), so the path has to
 // travel as a file: URI. It is percent-escaped so characters with URI

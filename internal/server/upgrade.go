@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 
 	"github.com/EthanY33/wirefan/internal/auth"
 	"github.com/EthanY33/wirefan/internal/conn"
@@ -20,6 +22,7 @@ import (
 	"github.com/EthanY33/wirefan/internal/store"
 	"github.com/coder/websocket"
 	"github.com/oklog/ulid/v2"
+	"golang.org/x/time/rate"
 )
 
 // defaultIPCap is the per-source-IP active-connection ceiling. Anyone trying
@@ -87,8 +90,10 @@ type UpgradeDeps struct {
 	ReplayCache    *auth.ReplayCache
 	Fanout         fanout.Fanout
 	RateLimit      *ratelimit.Limiter
+	KeyIPLimit     *ratelimit.Limiter // optional, as in server.Deps
 	Policy         conn.Policy
 	Hub            *hub.Hub
+	Limits         conn.Limits // optional, as in server.Deps
 	// Draining reports whether shutdown has started; nil means never. While
 	// it is true, upgrades get a 503 before any other check.
 	Draining func() bool
@@ -97,6 +102,7 @@ type UpgradeDeps struct {
 type UpgradeHandler struct {
 	deps           UpgradeDeps
 	trustedProxies []netip.Prefix
+	upgradeFailed  rate.Sometimes // limits the warnings about failed upgrades
 
 	ipMu    sync.Mutex
 	ipCount map[string]int
@@ -107,13 +113,18 @@ func NewUpgradeHandler(deps UpgradeDeps) *UpgradeHandler {
 	return &UpgradeHandler{
 		deps:           deps,
 		trustedProxies: parseTrustedProxies(os.Getenv("WIREFAN_TRUSTED_PROXIES")),
+		upgradeFailed:  rate.Sometimes{First: 10, Interval: time.Second},
 		ipCount:        map[string]int{},
 		ipCap:          parseIPCap(os.Getenv("WIREFAN_IP_CAP")),
 	}
 }
 
-// sanitizeLogValue strips characters that could let an attacker inject a fake
-// log line via reflected headers (CR, LF, NUL, vertical-tab, escape, DEL).
+// sanitizeLogValue puts a '?' in place of every control character except a tab,
+// and in place of every Unicode noncharacter, such as U+FFFE.
+// CR and LF could let an attacker inject a fake log line via reflected headers.
+// U+0080 to U+009F and the noncharacters have to go too, because the JSON handler
+// writes them as they are and journalctl hides a line that holds one. Some
+// terminals also obey U+0080 to U+009F.
 // Returns the value unchanged when no such characters appear, which is the
 // hot path for clean errors. Limited to 1 KiB so a giant request header
 // can't blow up the log volume on a sustained 4xx loop.
@@ -124,11 +135,9 @@ func sanitizeLogValue(s string) string {
 	}
 	clean := true
 	for _, r := range s {
-		if r == '\n' || r == '\r' || r == 0 || r == 0x1b || r == 0x7f || r < 0x20 {
-			if r != '\t' {
-				clean = false
-				break
-			}
+		if r != '\t' && unicode.In(r, unicode.Cc, unicode.Noncharacter_Code_Point) {
+			clean = false
+			break
 		}
 	}
 	if clean {
@@ -136,7 +145,7 @@ func sanitizeLogValue(s string) string {
 	}
 	out := make([]rune, 0, len(s))
 	for _, r := range s {
-		if r == '\n' || r == '\r' || r == 0 || r == 0x1b || r == 0x7f || (r < 0x20 && r != '\t') {
+		if r != '\t' && unicode.In(r, unicode.Cc, unicode.Noncharacter_Code_Point) {
 			out = append(out, '?')
 			continue
 		}
@@ -146,10 +155,13 @@ func sanitizeLogValue(s string) string {
 }
 
 // parseTrustedProxies turns a comma-separated CIDR / single-IP list into
-// netip.Prefix values. Bare IPs (e.g. "127.0.0.1") become /32 or /128.
-// Malformed entries are silently dropped — operators should verify with a
-// smoke test, and a hard failure here would block boot on a typo without
-// a config-validation tool to backstop it.
+// netip.Prefix values. Bare IPs (e.g. "127.0.0.1") become /32 or /128. An
+// entry that is neither is ignored with a warning, not an error: a server
+// that starts with a typo today has to keep starting within 1.x. The warning
+// says what the typo costs, because nothing else does: every client behind
+// that proxy counts against the proxy's own address, in the per-IP cap and in
+// the limit WIREFAN_KEY_IP_RATE sets. This runs once, when the server is
+// built, so each bad entry warns once per start.
 func parseTrustedProxies(raw string) []netip.Prefix {
 	if raw == "" {
 		return nil
@@ -171,8 +183,11 @@ func parseTrustedProxies(raw string) []netip.Prefix {
 			}
 			if p, err := a.Prefix(bits); err == nil {
 				prefixes = append(prefixes, p)
+				continue
 			}
 		}
+		slog.Warn("invalid WIREFAN_TRUSTED_PROXIES entry, ignoring it", "entry", sanitizeLogValue(s),
+			"effect", "connections through that proxy all count against its own address in the per-IP cap and in WIREFAN_KEY_IP_RATE")
 	}
 	return prefixes
 }
@@ -254,16 +269,27 @@ func clientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 	return raStr
 }
 
+// refuse answers a /v1/connect request that gets no WebSocket. The header lets
+// a page on another origin read why: a browser tells a page nothing about a
+// refused upgrade, so the JS client asks again with a plain GET, and without
+// the header it could not tell a revoked key from a server that is down. "*"
+// is safe here, because these replies hold no secret, and a page has to know a
+// key id already to learn from them whether it works.
+func refuse(w http.ResponseWriter, msg string, status int) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	http.Error(w, msg, status)
+}
+
 func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.deps.Draining != nil && h.deps.Draining() {
 		metrics.UpgradeRej.WithLabelValues("draining").Inc()
-		http.Error(w, "draining", http.StatusServiceUnavailable)
+		refuse(w, "draining", http.StatusServiceUnavailable)
 		return
 	}
 	keyID := r.URL.Query().Get("key")
 	if keyID == "" {
 		metrics.UpgradeRej.WithLabelValues("bad_key").Inc()
-		http.Error(w, "missing key", http.StatusUnauthorized)
+		refuse(w, "missing key", http.StatusUnauthorized)
 		return
 	}
 	k, err := h.deps.Store.LookupKey(r.Context(), keyID)
@@ -278,12 +304,12 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			metrics.UpgradeRej.WithLabelValues("store_error").Inc()
 			slog.Error("upgrade: lookup key", "err", err)
 		}
-		http.Error(w, "key store unavailable", http.StatusServiceUnavailable)
+		refuse(w, "key store unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if err != nil || k.RevokedAt != nil {
 		metrics.UpgradeRej.WithLabelValues("bad_key").Inc()
-		http.Error(w, "invalid key", http.StatusUnauthorized)
+		refuse(w, "invalid key", http.StatusUnauthorized)
 		return
 	}
 
@@ -297,7 +323,7 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.ipCount[ip] >= h.ipCap {
 		h.ipMu.Unlock()
 		metrics.UpgradeRej.WithLabelValues("phantom_cap").Inc()
-		http.Error(w, "too many connections from this IP", http.StatusTooManyRequests)
+		refuse(w, "too many connections from this IP", http.StatusTooManyRequests)
 		return
 	}
 	h.ipCount[ip]++
@@ -315,18 +341,27 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, err := websocket.Accept(w, r, opts)
 	if err != nil {
 		if !errors.Is(err, http.ErrAbortHandler) {
-			slog.Warn("ws upgrade failed", "err", sanitizeLogValue(err.Error()))
+			// Whoever knows a key id can get here as often as they like, and
+			// journald drops what a service logs above a rate. A line for each
+			// failure would cost the audit lines that come in between.
+			h.upgradeFailed.Do(func() {
+				slog.Warn("ws upgrade failed", "err", sanitizeLogValue(err.Error()))
+			})
 		}
 		return
 	}
 	sid := ulid.Make().String()
 	_ = conn.Run(r.Context(), c, sid, k.ID, conn.Deps{
+		Scopes:        k.Scopes,
 		Registry:      h.deps.Registry,
 		SigningSecret: h.deps.SigningSecret,
 		ReplayCache:   h.deps.ReplayCache,
 		Fanout:        h.deps.Fanout,
 		RateLimit:     h.deps.RateLimit,
+		KeyIPLimit:    h.deps.KeyIPLimit,
+		IPKey:         ip,
 		Policy:        h.deps.Policy,
 		Hub:           h.deps.Hub,
+		Limits:        h.deps.Limits,
 	})
 }

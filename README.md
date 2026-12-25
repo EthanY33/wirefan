@@ -39,7 +39,7 @@ not run Redis or pay for a hosted pub/sub service.
 |---|---|
 | **Protocol** | JSON over WebSocket, one object per frame, versioned `v1` ([spec](docs/PROTOCOL.md)) |
 | **Auth** | API key per app; HMAC-SHA256 subscribe tokens bound to one connection and one channel, five-minute expiry, replay-protected |
-| **Delivery** | FIFO per subscriber; a subscriber that cannot keep up is disconnected instead of stalling the channel |
+| **Delivery** | FIFO per subscriber; a subscriber that cannot keep up never stalls the channel. By default it is disconnected, and with a drop policy it misses messages instead |
 | **Operations** | Prometheus metrics and pprof on a loopback admin listener, graceful drain, checksum-verified upgrades that roll back on a failed health check |
 | **Footprint** | One binary for linux/amd64 and linux/arm64; API keys in an embedded SQLite file |
 | **Stability** | [SemVer from 1.0](docs/COMPATIBILITY.md): protocol, HTTP API, flags and metric names are stable across 1.x |
@@ -88,16 +88,19 @@ make build            # or: go build -o bin/wirefan ./cmd/wirefan
 `--allowed-origins` is required; `*` and any other pattern that matches every origin (such as `https://*` or `http://*`; scheme-only wildcards are refused too) are only accepted together with `--dev`.
 The admin token is never printed. On first boot wirefan writes it to
 `var/admin.token` (set `WIREFAN_STATE_DIR` to move it, or pass the token in
-`WIREFAN_ADMIN_TOKEN`). Use it to mint an API key on the loopback admin
-listener:
+`WIREFAN_ADMIN_TOKEN`). `wirefan keys` reads it there and mints an API key on
+the loopback admin listener. In a second shell in the same directory:
 
 ```bash
-curl -s -X POST http://127.0.0.1:6060/v1/keys \
-  -H "Authorization: Bearer $(cat var/admin.token)" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"dev"}'
-# {"id":"01...","name":"dev","secret":"..."}
+./bin/wirefan keys create --name dev
+# id      01...
+# secret  ...
 ```
+
+`wirefan keys list` and `wirefan keys revoke <id>` go with it. Releases up to
+v1.0.2 do not have these commands; for those,
+[step 6 of the runbook](docs/DEPLOY.md#6-verify-and-mint-the-first-api-key)
+shows the request to send with `curl`.
 
 Open `http://localhost:8080/?key=<id>` in two tabs to watch a message fan
 out, or point any WebSocket client at `ws://localhost:8080/v1/connect?key=<id>`:
@@ -111,7 +114,20 @@ client  {"type":"publish","channel":"chat","data":{"hello":"world"}}
 server  {"type":"event","channel":"chat","data":{"hello":"world"},"id":"01..."}
 ```
 
-The secret is only needed for `private-` and `presence-` channels. Keep it on your server.
+Your backend can publish without a WebSocket. It needs the secret as well as
+the id, and a release newer than v1.0.2:
+
+```bash
+curl http://localhost:8080/v1/publish \
+  -H 'Authorization: Bearer <id>:<secret>' \
+  -d '{"channel":"chat","data":{"hello":"world"}}'
+# {"id":"01..."}
+```
+
+Keep the secret on your server. Clients only need the id, and a token for each
+`private-` or `presence-` channel, which your server asks wirefan to sign.
+Whoever has the id can publish as well, unless you
+[make a key that can only listen](docs/DEPLOY.md#a-key-that-can-only-listen).
 
 ## How it works
 
@@ -120,10 +136,10 @@ The secret is only needed for `private-` and `presence-` channels. Keep it on yo
 </p>
 
 One process runs two listeners. The public one (`--listen`, default `:8080`)
-carries WebSocket traffic, token signing, the health check and the demo
-page. The admin one (`--admin-addr`, default `127.0.0.1:6060`) carries key
-administration, `/metrics` and `/debug/pprof/*`, and stays on loopback
-unless you move it.
+carries WebSocket traffic, publishes over HTTP, token signing, the health
+check and the demo page. The admin one (`--admin-addr`, default
+`127.0.0.1:6060`) carries key administration, `/metrics` and
+`/debug/pprof/*`, and stays on loopback unless you move it.
 
 The interesting parts are swappable behind interfaces and chosen at boot,
 so the same binary benchmarks both strategies:
@@ -139,15 +155,17 @@ so the same binary benchmarks both strategies:
   <img src="docs/img/message-lifecycle.png" alt="Sequence diagram: client A connects and subscribes, client B subscribes, client A publishes, and wirefan delivers the event to both subscribers" width="100%">
 </p>
 
-A publish is rate-limited per connection and per API key, stamped with a
-ULID, and copied into the send buffer of every subscriber on the channel.
-Each connection has its own write pump and send buffer (256 messages, and
-no more than 1 MiB once it holds 64), so one slow reader cannot delay the
-others: when its buffer fills it is disconnected (with close code 1008 when
-its socket still accepts one) and everyone else keeps receiving. The buffer
-holds more messages than the largest burst one key's rate limits admit, so
-a burst within the byte limit cannot by itself fill it for a reader that is
-keeping up.
+A publish is rate-limited per API key and, on a WebSocket, per connection. It
+is stamped with a ULID and copied into the send buffer of every subscriber on
+the channel.
+Each connection has its own write pump and send buffer (320 messages by
+default, and no more than 1 MiB once it holds 64), so one slow reader cannot
+delay the others: when its buffer fills it is disconnected (with close code
+1008 when its socket still accepts one) and everyone else keeps receiving.
+The buffer holds more messages than the largest burst one key's rate limits
+admit, so a burst within the byte limit cannot by itself fill it for a reader
+that is keeping up. With `--slow-consumer-policy` a slow reader can stay
+connected and miss messages instead.
 
 <p align="center">
   <img src="docs/img/private-channel-auth.png" alt="Sequence diagram: the browser connects and learns its socket_id, asks your app server for access, your app server calls /v1/auth/sign with the key secret, wirefan returns a token, and the browser subscribes with it" width="100%">
@@ -180,10 +198,16 @@ import { WirefanClient } from "@wirefan/client";
 const client = new WirefanClient({
   url: "wss://relay.example.com",
   key: "01...",
-  authorize: ({ socketId, channel }) =>
-    fetch("/wirefan/token", { method: "POST", body: JSON.stringify({ socketId, channel }) })
-      .then((r) => r.json())
-      .then((j) => j.token),
+  authorize: async ({ socketId, channel }) => {
+    const res = await fetch("/wirefan/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ socketId, channel }),
+    });
+    if (res.status === 403) return ""; // wirefan refuses it, so the client drops the channel
+    if (!res.ok) throw new Error(`no token: HTTP ${res.status}`);
+    return (await res.json()).token;
+  },
 });
 
 await client.connect();
@@ -191,9 +215,18 @@ await client.subscribe("private-room", (ev) => console.log(ev.data));
 client.publish("private-room", { hello: "world" });
 ```
 
-It is not on npm yet; see [`clients/js/README.md`](clients/js/README.md) to
-install it from the repo. Any WebSocket client works too: the protocol is
-plain JSON.
+`/wirefan/token` is a route on your own app server, which decides who may
+join a channel. One to copy is
+[`clients/js/examples/token-route.mjs`](clients/js/examples/token-route.mjs):
+you give it your access check, and it gets the token from wirefan. In the
+callback, return an empty string only when the user may not join, since it
+makes the client drop the channel; throw on any other failure, which counts as
+temporary, so that `subscribe()` rejects with your error and a resubscribe
+after a reconnect is retried.
+
+The client is not on npm yet; see
+[`clients/js/README.md`](clients/js/README.md) to install it from the repo.
+Any WebSocket client works too: the protocol is plain JSON.
 
 ## Performance
 
@@ -234,7 +267,7 @@ row:
 
 ```bash
 go build -o bin/loadtest ./cmd/loadtest
-docker build -f deploy/Dockerfile -t wirefan:bench .
+docker build -f deploy/Dockerfile --build-arg VERSION="$(git describe --tags --always --dirty)" -t wirefan:bench .
 CONNS=500 CHANNELS=50 RATE=10 REPS=3 DURATION=30s CELLS="per-conn/sync-map" RUN_TAG=-repro bash scripts/bench.sh
 ```
 
@@ -290,7 +323,7 @@ the egress controls in [Appendix D](docs/DEPLOY.md#appendix-d-a-public-demo).
 <summary><b>How a release is built</b></summary>
 <br>
 <p align="center">
-  <img src="docs/img/ci-release-pipeline.png" alt="Pipeline: every push to main and every pull request runs build, vuln and client-js jobs; a version tag runs CI, builds amd64 and arm64 natively with the version stamped in, publishes SHA256SUMS and CHANGELOG notes to a GitHub release, which deploy.sh installs" width="100%">
+  <img src="docs/img/ci-release-pipeline.png" alt="Pipeline: every push to main and every pull request runs the jobs build, vuln, client-js, check-script and systemd-unit, which all have to pass before a merge; a version tag runs CI, builds amd64 and arm64 natively with the version stamped in, publishes SHA256SUMS and CHANGELOG notes to a GitHub release, which deploy.sh installs" width="100%">
 </p>
 </details>
 
@@ -299,12 +332,14 @@ the egress controls in [Appendix D](docs/DEPLOY.md#appendix-d-a-public-demo).
 - **`coder/websocket`.** A context-aware API with a small surface, and
   actively maintained (it is the continuation of `nhooyr/websocket`).
 - **SQLite, not a database server.** API keys are a small, rarely written
-  table. One file, zero operations, and backups with `sqlite3 .backup`.
+  table. One file, zero operations, and `wirefan db backup` copies it while
+  the server runs.
 - **No per-channel broadcast lock.** Broadcast snapshots subscribers and
   releases the lock before sending, so concurrent publishes to one channel
   are not serialized behind each other's send loops. (A slow subscriber
-  never blocks a send either way: a full buffer disconnects it.) The cost
-  is that there is no total order across subscribers, only per subscriber.
+  never blocks a send either way. By default a full buffer disconnects it,
+  and with a drop policy it misses messages instead.) The cost is that there
+  is no total order across subscribers, only per subscriber.
 - **A signing secret that never leaves the process.** It is generated at
   boot and held in memory, so there is no key material on disk to steal and
   a restart invalidates every outstanding token. Tokens are bound to one
@@ -322,7 +357,7 @@ the egress controls in [Appendix D](docs/DEPLOY.md#appendix-d-a-public-demo).
   is reserved and token-protected today.
 - Publishing `@wirefan/client` to npm.
 
-Planned work for 1.1 to 1.3 is in [`ROADMAP.md`](ROADMAP.md).
+What ships next and what is not scheduled is in [`ROADMAP.md`](ROADMAP.md).
 
 ## Development
 
@@ -350,7 +385,7 @@ privately as described in [`SECURITY.md`](SECURITY.md).
 | [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) | What SemVer covers from 1.0 on |
 | [`clients/js/README.md`](clients/js/README.md) | `@wirefan/client` usage and reconnect semantics |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes |
-| [`ROADMAP.md`](ROADMAP.md) | Planned work by milestone, with an issue and a plan doc for each item |
+| [`ROADMAP.md`](ROADMAP.md) | What ships next and what is not scheduled, with a plan doc for each area |
 
 The diagrams were designed in Figma and each one cites the source files it
 was drawn from.

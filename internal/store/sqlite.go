@@ -3,14 +3,15 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/EthanY33/wirefan/internal/auth"
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/oklog/ulid/v2"
 )
 
 type sqliteStore struct{ db *sql.DB }
@@ -55,50 +56,77 @@ func NewSQLite(path string) (Store, error) {
 }
 
 func (s *sqliteStore) CreateKey(ctx context.Context, name, secretHash string) (Key, error) {
-	k := Key{ID: ulid.Make().String(), Name: name, SecretHash: secretHash, CreatedAt: time.Now().UTC()}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO keys(id,name,secret_hash,created_at) VALUES(?,?,?,?)`,
-		k.ID, k.Name, k.SecretHash, k.CreatedAt.UnixMilli())
+	return s.CreateScopedKey(ctx, name, secretHash, nil)
+}
+
+func (s *sqliteStore) CreateScopedKey(ctx context.Context, name, secretHash string, scopes *auth.Scopes) (Key, error) {
+	k := Key{ID: newKeyID(), Name: name, SecretHash: secretHash, Scopes: scopes, CreatedAt: time.Now().UTC()}
+	var scopesJSON any // NULL for a key with full access
+	if scopes != nil {
+		b, err := json.Marshal(scopes)
+		if err != nil {
+			return Key{}, err
+		}
+		scopesJSON = string(b)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO keys(id,name,secret_hash,created_at,scopes) VALUES(?,?,?,?,?)`,
+		k.ID, k.Name, k.SecretHash, k.CreatedAt.UnixMilli(), scopesJSON)
 	return k, err
 }
 
-func (s *sqliteStore) LookupKey(ctx context.Context, id string) (Key, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id,name,secret_hash,created_at,revoked_at FROM keys WHERE id=?`, id)
+// keyColumns are the columns that scanKey reads, in its order.
+const keyColumns = `id,name,secret_hash,secret_hash_prev,prev_expires_at,created_at,revoked_at,scopes`
+
+// scanKey reads one row of keyColumns. Scopes it cannot read are an error, not
+// a key without any: the server then answers 503 for the key instead of giving
+// it full access.
+func scanKey(row interface{ Scan(dest ...any) error }) (Key, error) {
 	var k Key
 	var createdMs int64
-	var revokedMs sql.NullInt64
-	err := row.Scan(&k.ID, &k.Name, &k.SecretHash, &createdMs, &revokedMs)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Key{}, ErrKeyNotFound
-	}
-	if err != nil {
+	var prevMs, revokedMs sql.NullInt64
+	var prevHash, scopesJSON sql.NullString
+	if err := row.Scan(&k.ID, &k.Name, &k.SecretHash, &prevHash, &prevMs, &createdMs, &revokedMs, &scopesJSON); err != nil {
 		return Key{}, err
+	}
+	k.PrevSecretHash = prevHash.String
+	if prevMs.Valid {
+		t := time.UnixMilli(prevMs.Int64).UTC()
+		k.PrevExpiresAt = &t
 	}
 	k.CreatedAt = time.UnixMilli(createdMs).UTC()
 	if revokedMs.Valid {
 		t := time.UnixMilli(revokedMs.Int64).UTC()
 		k.RevokedAt = &t
 	}
+	if scopesJSON.Valid {
+		scopes, err := auth.ParseScopes([]byte(scopesJSON.String))
+		if err != nil {
+			return Key{}, fmt.Errorf("key %s: %w", k.ID, err)
+		}
+		k.Scopes = scopes
+	}
 	return k, nil
 }
 
+func (s *sqliteStore) LookupKey(ctx context.Context, id string) (Key, error) {
+	k, err := scanKey(s.db.QueryRowContext(ctx, `SELECT `+keyColumns+` FROM keys WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Key{}, ErrKeyNotFound
+	}
+	return k, err
+}
+
 func (s *sqliteStore) ListKeys(ctx context.Context) ([]Key, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,secret_hash,created_at,revoked_at FROM keys`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+keyColumns+` FROM keys`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var out []Key
 	for rows.Next() {
-		var k Key
-		var createdMs int64
-		var revokedMs sql.NullInt64
-		if err := rows.Scan(&k.ID, &k.Name, &k.SecretHash, &createdMs, &revokedMs); err != nil {
+		k, err := scanKey(rows)
+		if err != nil {
 			return nil, err
-		}
-		k.CreatedAt = time.UnixMilli(createdMs).UTC()
-		if revokedMs.Valid {
-			t := time.UnixMilli(revokedMs.Int64).UTC()
-			k.RevokedAt = &t
 		}
 		out = append(out, k)
 	}
@@ -115,6 +143,41 @@ func (s *sqliteStore) RevokeKey(ctx context.Context, id string) error {
 		return ErrKeyNotFound
 	}
 	return nil
+}
+
+func (s *sqliteStore) RotateSecret(ctx context.Context, id, newHash string, prevUntil *time.Time) (Key, error) {
+	// Also stops at a row that cannot be read, while the old secret is still there.
+	if _, err := s.LookupKey(ctx, id); err != nil {
+		return Key{}, err
+	}
+	var prevMs any // NULL drops the old secret
+	if prevUntil != nil {
+		prevMs = prevUntil.UnixMilli()
+	}
+	// One statement, so that a revoke or another rotate at the same moment comes
+	// before it or after it. In SET, secret_hash is still the old one.
+	k, err := scanKey(s.db.QueryRowContext(ctx, `
+		UPDATE keys
+		SET secret_hash_prev = CASE WHEN ?1 IS NULL THEN NULL ELSE secret_hash END,
+		    prev_expires_at = ?1,
+		    secret_hash = ?2
+		WHERE id = ?3 AND revoked_at IS NULL
+		RETURNING `+keyColumns, prevMs, newHash, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Key{}, ErrKeyRevoked
+	}
+	return k, err
+}
+
+// Probe reads a column that is not in the index on ids. SQLite would take an id
+// from that index and not notice that the table cannot be read.
+func (s *sqliteStore) Probe(ctx context.Context) error {
+	var hash string
+	err := s.db.QueryRowContext(ctx, `SELECT secret_hash FROM keys LIMIT 1`).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func (s *sqliteStore) Close() error { return s.db.Close() }

@@ -32,11 +32,41 @@ npm test
 ```
 
 `bash scripts/check.sh` runs all of these in one go, apart from one 65-second
-test. CI runs it on every pull request, next to the full suite.
+test. CI runs it on every pull request, next to the full suite. CI tests Linux
+on amd64 and arm64, and Windows; macOS is not tested.
+
+CI also opens the demo page in a real Chrome. After changing `web/` or
+`clients/js/src`, run that check too. It uses the Chrome you have installed,
+and the server is built first because the page is embedded in it:
+
+```bash
+go build ./cmd/wirefan
+WIREFAN_BROWSER_TEST=1 npm --prefix clients/js test -- test/demo-page.test.ts
+```
 
 `make build`, `make test-race`, `make lint` and `make bench` wrap the same
 commands. `make bench` needs Docker and bash; see
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+## Fuzzing
+
+The fuzz targets, in `*_fuzz_test.go`, feed generated input to the code that
+reads what clients send. `go test` runs each one on its seeds like any other
+test. To have Go look for new inputs that break one:
+
+```bash
+go test -run='^$' -fuzz='^FuzzHandle$' -fuzztime=60s -fuzzminimizetime=100x ./internal/conn
+```
+
+Keep `-fuzzminimizetime`. Without it Go spends most of a short run shortening
+the inputs it already has instead of trying new ones.
+
+`.github/workflows/fuzz.yml` runs every target for 60 s on pull requests that
+touch the code it covers. It is not a required check.
+
+When an input fails, Go writes it to a file under `testdata/fuzz` in that
+package, and the workflow prints the file in its log. Commit the file together
+with the fix. From then on `go test` runs it too.
 
 ## Invariants that reviews check
 
@@ -49,11 +79,13 @@ commands. `make bench` needs Docker and bash; see
   its own order. Per-channel total ordering is not a guarantee, and adding a
   broadcast-wide lock to get it would serialize every publish to a channel
   behind the previous one's send loop.
-- **Connection tunables live in one place.** Send-buffer size, write
-  deadline, channel and subscriber caps and per-connection rate limits are
-  constants in `internal/conn/conn.go`; the keepalive timers `pingInterval`
-  and `pongWait` are package variables there so tests can shorten them.
-  There is no read deadline. Change them there, not at call sites.
+- **Connection tunables live in one place.** The limits an operator can set
+  with a flag are `conn.Limits` in `internal/conn/conn.go`, next to their
+  defaults. The bounds of the send buffer and the rate for subscribes and
+  unsubscribes are constants there; the write deadline `writeDeadline` and
+  the keepalive timers `pingInterval` and `pongWait` are package variables
+  there so tests can shorten them. There is no read deadline. Change them
+  there, not at call sites.
 - **Docs follow behavior.** A change to frames, error codes or close codes
   updates [`docs/PROTOCOL.md`](docs/PROTOCOL.md). A new package updates the
   repo map in [`ARCHITECTURE.md`](ARCHITECTURE.md). A performance claim links
