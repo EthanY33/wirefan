@@ -883,10 +883,21 @@ echo "trusted_proxies $(echo "${CF_V4},${CF_V6}" | tr ',' ' ')"
 change it. Re-run the fetch on a schedule (a monthly cron that regenerates
 the line and the Caddyfile's `trusted_proxies`, then restarts wirefan and
 reloads Caddy, is enough) or whenever Cloudflare announces a range change.
-Note the footgun in `.env.example`: malformed entries are silently
-dropped, so smoke-test after every edit by connecting and checking that
+wirefan ignores an entry that is not an IP address or CIDR and keeps
+starting, with a warning that names the entry, so look for one after every
+edit and restart:
+
+```bash
+sudo journalctl -u wirefan --since "10 min ago" | grep WIREFAN_TRUSTED_PROXIES
+# expect: no output
+```
+
+A list that is valid but incomplete or out of date produces no warning,
+so also check that
 `wirefan_upgrade_rejected_total{reason="phantom_cap"}` (the per-IP cap)
-is not climbing with real traffic.
+is not climbing with real traffic, and neither is
+`wirefan_rate_limited_total{scope="key_ip"}` if you set
+`WIREFAN_KEY_IP_RATE`.
 
 ### C.2 TLS: origin certificate, Full (Strict), no ACME
 

@@ -148,10 +148,13 @@ func sanitizeLogValue(s string) string {
 }
 
 // parseTrustedProxies turns a comma-separated CIDR / single-IP list into
-// netip.Prefix values. Bare IPs (e.g. "127.0.0.1") become /32 or /128.
-// Malformed entries are silently dropped — operators should verify with a
-// smoke test, and a hard failure here would block boot on a typo without
-// a config-validation tool to backstop it.
+// netip.Prefix values. Bare IPs (e.g. "127.0.0.1") become /32 or /128. An
+// entry that is neither is ignored with a warning, not an error: a server
+// that starts with a typo today has to keep starting within 1.x. The warning
+// says what the typo costs, because nothing else does: every client behind
+// that proxy counts against the proxy's own address, in the per-IP cap and in
+// the limit WIREFAN_KEY_IP_RATE sets. This runs once, when the server is
+// built, so each bad entry warns once per start.
 func parseTrustedProxies(raw string) []netip.Prefix {
 	if raw == "" {
 		return nil
@@ -173,8 +176,11 @@ func parseTrustedProxies(raw string) []netip.Prefix {
 			}
 			if p, err := a.Prefix(bits); err == nil {
 				prefixes = append(prefixes, p)
+				continue
 			}
 		}
+		slog.Warn("invalid WIREFAN_TRUSTED_PROXIES entry, ignoring it", "entry", sanitizeLogValue(s),
+			"effect", "connections through that proxy all count against its own address in the per-IP cap and in WIREFAN_KEY_IP_RATE")
 	}
 	return prefixes
 }

@@ -94,6 +94,55 @@ func TestParseTrustedProxies(t *testing.T) {
 	}
 }
 
+// TestTrustedProxiesWarnsOnBadEntry: an entry that is neither a CIDR nor an
+// IP address used to vanish without a word, and behind the proxy it was meant
+// to name, the per-IP cap then counted every client as one, as would the limit
+// WIREFAN_KEY_IP_RATE sets. Building the server must name each such entry in
+// one warning, keep the good entries next to it, and stay quiet about a list
+// that is fine.
+func TestTrustedProxiesWarnsOnBadEntry(t *testing.T) {
+	cases := []struct {
+		name, env string
+		trusted   int
+		warned    []string // the entry as each warning shows it, in order
+	}{
+		{"unset", "", 0, nil},
+		{"valid list", "127.0.0.1, 10.0.0.0/8,2001:db8::/32,::1", 4, nil},
+		{"trailing comma", "127.0.0.1,", 1, nil},
+		{"typo between good entries", "10.0.0.0/8,172.17.0.0/33,::1", 2, []string{`entry=172.17.0.0/33`}},
+		// docker run --env-file keeps the quotes as part of the value.
+		{"quoted CIDR", `"172.17.0.0/16"`, 0, []string{`entry="\"172.17.0.0/16\""`}},
+		{"quoted list", `"10.0.0.0/8,192.168.0.0/16"`, 0, []string{`entry="\"10.0.0.0/8"`, `entry="192.168.0.0/16\""`}},
+		{"line break", "bogus\nlevel=ERROR msg=forged", 0, []string{`entry="bogus?level=ERROR msg=forged"`}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("WIREFAN_IP_CAP", "")
+			t.Setenv("WIREFAN_TRUSTED_PROXIES", c.env)
+			logs := captureLogs(t)
+			h := NewUpgradeHandler(UpgradeDeps{})
+
+			if len(h.trustedProxies) != c.trusted {
+				t.Errorf("%d trusted prefixes, want %d", len(h.trustedProxies), c.trusted)
+			}
+			var lines []string
+			if out := strings.TrimSpace(logs.String()); out != "" {
+				lines = strings.Split(out, "\n")
+			}
+			if len(lines) != len(c.warned) {
+				t.Fatalf("%d log lines, want %d; log output: %q", len(lines), len(c.warned), lines)
+			}
+			for i, entry := range c.warned {
+				for _, want := range []string{"level=WARN", "WIREFAN_TRUSTED_PROXIES", entry, "per-IP cap", "WIREFAN_KEY_IP_RATE"} {
+					if !strings.Contains(lines[i], want) {
+						t.Errorf("warning %d does not contain %s: %s", i, want, lines[i])
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestClientIPNoTrust(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "203.0.113.5:1234"

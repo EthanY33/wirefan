@@ -105,6 +105,10 @@ exactly what that covers.
   of its signature is not the one the server issued. Three other characters
   used to pass there as well. That was harmless, because a token works only
   once however it is spelled, and every token the server issues still works.
+- An entry in `WIREFAN_TRUSTED_PROXIES` that is not an IP address or CIDR is
+  now named in a warning at startup. It used to be dropped without a word,
+  and behind that proxy the limit of 200 connections per client IP then
+  applied to all clients together. The server still starts.
 - JavaScript client: `authorize()` now has a deadline, `authorizeTimeoutMs`
   (default: the value of `ackTimeoutMs`). If it does not settle in time the
   attempt fails with the new `AuthorizeTimeoutError`, which a resubscribe
