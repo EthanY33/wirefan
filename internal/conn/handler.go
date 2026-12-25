@@ -28,7 +28,8 @@ const maxChannelNameLen = 128
 
 // ValidateChannelName enforces the channel-name rules shared by the WS
 // protocol, POST /v1/auth/sign and POST /v1/publish: non-empty, at most
-// maxChannelNameLen bytes, no control characters.
+// maxChannelNameLen bytes, no control characters. POST /v1/keys holds the
+// channel prefixes of a key's scopes to them too.
 func ValidateChannelName(name string) error {
 	if name == "" {
 		return errors.New("channel name is empty")
@@ -155,6 +156,12 @@ func (c *Conn) handleSubscribe(msg incoming) {
 		c.sendOpError(msg, "RESERVED_CHANNEL", "channel name reserved for server use")
 		return
 	}
+	// A key limited to some channels may still read the stats channel, which
+	// holds only totals.
+	if !reservedSubscribeAllowed(msg.Channel) && !c.scopes.AllowsChannel(msg.Channel) {
+		c.sendOpError(msg, "FORBIDDEN_SCOPE", "this API key may not use this channel")
+		return
+	}
 	if !c.allowControl(msg) {
 		return
 	}
@@ -219,6 +226,17 @@ func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
 		c.sendOpError(msg, "RESERVED_CHANNEL", "channel name reserved for server use")
 		return
 	}
+	// Like the check in handleSubscribe, before the rate limits: a page that
+	// keeps trying what its key may not do uses up nothing the key's other conns
+	// share.
+	if !c.scopes.MayPublish() {
+		c.sendOpError(msg, "FORBIDDEN_SCOPE", "this API key may not publish")
+		return
+	}
+	if !c.scopes.AllowsChannel(msg.Channel) {
+		c.sendOpError(msg, "FORBIDDEN_SCOPE", "this API key may not use this channel")
+		return
+	}
 	c.subsMu.Lock()
 	ch, ok := c.subs[msg.Channel]
 	c.subsMu.Unlock()
@@ -241,10 +259,10 @@ func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
 // Publish sends data to the subscribers of ch, the channel called name, and
 // returns the id of the event. handlePublish and POST /v1/publish both end
 // here, so a subscriber gets the same frame either way. The caller has made
-// every check: a valid name that is not reserved, data that is valid UTF-8, and
-// the rate limits. ch is nil when the registry has no such channel. There is
-// nobody to send to then, but the publish was accepted, so it still counts and
-// gets an id.
+// every check: a valid name that is not reserved, data that is valid UTF-8, the
+// scopes of the API key, and the rate limits. ch is nil when the registry has no
+// such channel. There is nobody to send to then, but the publish was accepted,
+// so it still counts and gets an id.
 func Publish(ctx context.Context, f fanout.Fanout, ch *registry.Channel, name string, data json.RawMessage) string {
 	id := ulid.Make().String()
 	metrics.Published.Inc()

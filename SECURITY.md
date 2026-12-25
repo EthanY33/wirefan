@@ -33,6 +33,10 @@ Things that are working as designed, documented in
 - Public channels are readable by any client holding a valid API key id.
   Use `private-*` or `presence-*` channels, which require an HMAC-signed
   subscribe token, for anything that needs authorization.
+- A client can publish to every channel it can subscribe to, unless its API
+  key was created with `scopes` that do not allow it. The key id in a web page
+  is public, so give a page whose visitors only listen a key that cannot
+  publish, as in [`docs/DEPLOY.md`](docs/DEPLOY.md) section 6.
 - The admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`) binds to
   `127.0.0.1:6060` by default. Exposing it publicly is an operator choice.
 - `X-Forwarded-For` is honored only from addresses listed in

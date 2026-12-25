@@ -64,10 +64,10 @@ CREATE TABLE IF NOT EXISTS keys (
 // migrations is the ordered, append-only list of schema steps. Versions must
 // be contiguous starting at 1; validateMigrations enforces this on every
 // open, so a copy-pasted step with an unbumped version fails loudly instead
-// of silently never running. The list currently holds only the baseline:
-// no post-v0.2.0 schema change has been justified yet, and inventing one to
-// exercise the runner would be worse than shipping the honest no-op. The
-// runner itself is exercised against multi-step lists in migrate_test.go.
+// of silently never running. Each new step keeps older binaries from opening
+// the file, so the release that adds one has to say in CHANGELOG.md that going
+// back needs a backup from before it. The runner itself is exercised against
+// synthetic lists in migrate_test.go.
 var migrations = []migration{
 	{
 		version: 1,
@@ -78,6 +78,16 @@ var migrations = []migration{
 			// fresh on an empty database. Both states converge to the
 			// same version-1 schema.
 			_, err := tx.Exec(createKeysTableSQL)
+			return err
+		},
+	},
+	{
+		version: 2,
+		name:    "keys.scopes: what a key may do",
+		apply: func(tx execer) error {
+			// JSON that auth.ParseScopes reads. NULL, which the keys already in
+			// the table get, means full access.
+			_, err := tx.Exec(`ALTER TABLE keys ADD COLUMN scopes TEXT`)
 			return err
 		},
 	},

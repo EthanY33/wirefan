@@ -266,7 +266,8 @@ func clientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 // a page on another origin read why: a browser tells a page nothing about a
 // refused upgrade, so the JS client asks again with a plain GET, and without
 // the header it could not tell a revoked key from a server that is down. "*"
-// is safe here, because key ids are public and these replies hold no secret.
+// is safe here, because these replies hold no secret, and a page has to know a
+// key id already to learn from them whether it works.
 func refuse(w http.ResponseWriter, msg string, status int) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	http.Error(w, msg, status)
@@ -339,6 +340,7 @@ func (h *UpgradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sid := ulid.Make().String()
 	_ = conn.Run(r.Context(), c, sid, k.ID, conn.Deps{
+		Scopes:        k.Scopes,
 		Registry:      h.deps.Registry,
 		SigningSecret: h.deps.SigningSecret,
 		ReplayCache:   h.deps.ReplayCache,

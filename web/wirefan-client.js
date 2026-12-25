@@ -110,6 +110,7 @@ const DEFINITIVE_SUBSCRIBE_CODES = new Set([
     "AUTH_FAILED",
     "AUTH_REPLAYED",
     "RESERVED_CHANNEL",
+    "FORBIDDEN_SCOPE",
     "BAD_CHANNEL",
 ]);
 function isDefinitiveRefusal(err) {

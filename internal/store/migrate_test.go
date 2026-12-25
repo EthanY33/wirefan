@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,9 @@ import (
 	"sync"
 	"testing"
 )
+
+// newestVersion is the schema version NewSQLite leaves a database at.
+var newestVersion = migrations[len(migrations)-1].version
 
 // fileBytes snapshots the main database file so refusal tests can prove the
 // refused file was left byte-for-byte unmodified.
@@ -77,6 +81,24 @@ CREATE TABLE IF NOT EXISTS keys (
 	return id, secretHash
 }
 
+// makeVersionDatabase builds a database as a release that knew only the first
+// version migrations left it. It inserts one key and returns its id and secret
+// hash.
+func makeVersionDatabase(t *testing.T, path string, version int) (id, secretHash string) {
+	t.Helper()
+	db := openRaw(t, path)
+	defer func() { _ = db.Close() }()
+	if err := migrate(db, migrations[:version]); err != nil {
+		t.Fatalf("migrate to version %d: %v", version, err)
+	}
+	id, secretHash = "01HV0ANOLDERSCHEMA00000000", "deadbeefcafef00d"
+	if _, err := db.Exec(`INSERT INTO keys(id,name,secret_hash,created_at) VALUES(?,?,?,?)`,
+		id, "older", secretHash, int64(1714000000000)); err != nil {
+		t.Fatalf("insert key: %v", err)
+	}
+	return id, secretHash
+}
+
 func TestMigrateEmptyDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fresh.db")
 	s, err := NewSQLite(path)
@@ -97,18 +119,33 @@ func TestMigrateEmptyDatabase(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if v := userVersion(t, path); v != 1 {
-		t.Fatalf("user_version = %d, want 1", v)
+	if v := userVersion(t, path); v != newestVersion {
+		t.Fatalf("user_version = %d, want %d", v, newestVersion)
 	}
 }
 
-func TestMigrateV020Database(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v020.db")
-	id, secretHash := makeV020Database(t, path)
+// TestMigrateOlderDatabase upgrades a database from each release that had
+// another schema.
+func TestMigrateOlderDatabase(t *testing.T) {
+	t.Run("v0.2.0", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "older.db")
+		id, secretHash := makeV020Database(t, path)
+		testUpgrade(t, path, id, secretHash)
+	})
+	for v := 1; v < newestVersion; v++ {
+		t.Run(fmt.Sprintf("version %d", v), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "older.db")
+			id, secretHash := makeVersionDatabase(t, path, v)
+			testUpgrade(t, path, id, secretHash)
+		})
+	}
+}
 
+// testUpgrade opens the older database at path, which holds one key.
+func testUpgrade(t *testing.T, path, id, secretHash string) {
 	s, err := NewSQLite(path)
 	if err != nil {
-		t.Fatalf("NewSQLite on v0.2.0 database: %v", err)
+		t.Fatalf("NewSQLite on an older database: %v", err)
 	}
 	defer func() { _ = s.Close() }()
 
@@ -125,6 +162,10 @@ func TestMigrateV020Database(t *testing.T) {
 	if got.RevokedAt != nil {
 		t.Fatalf("RevokedAt = %v, want nil", got.RevokedAt)
 	}
+	// Older keys had no limits, so they must not gain any.
+	if got.Scopes != nil {
+		t.Fatalf("Scopes = %+v, want nil", got.Scopes)
+	}
 
 	// New writes must work alongside the adopted rows.
 	if _, err := s.CreateKey(context.Background(), "post-upgrade", "h2"); err != nil {
@@ -140,8 +181,8 @@ func TestMigrateV020Database(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if v := userVersion(t, path); v != 1 {
-		t.Fatalf("user_version = %d, want 1", v)
+	if v := userVersion(t, path); v != newestVersion {
+		t.Fatalf("user_version = %d, want %d", v, newestVersion)
 	}
 }
 
@@ -170,8 +211,8 @@ func TestMigrateIdempotentReopen(t *testing.T) {
 		if err := s.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if v := userVersion(t, path); v != 1 {
-			t.Fatalf("user_version after reopen %d = %d, want 1", i, v)
+		if v := userVersion(t, path); v != newestVersion {
+			t.Fatalf("user_version after reopen %d = %d, want %d", i, v, newestVersion)
 		}
 	}
 }
@@ -249,9 +290,8 @@ func TestMigrateRefusesUnrecognizedKeysTable(t *testing.T) {
 }
 
 // TestMigrationRunnerMultiStep exercises the runner with a synthetic
-// two-step list (the production list is a single baseline; see the comment
-// on migrations). It proves ordered application, per-step version bumps,
-// and that a second run is a no-op.
+// two-step list, so it can see each step run. It proves ordered application,
+// per-step version bumps, and that a second run is a no-op.
 func TestMigrationRunnerMultiStep(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "multi.db")
 	db := openRaw(t, path)

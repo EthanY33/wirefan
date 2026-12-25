@@ -17,10 +17,11 @@ import (
 )
 
 // FuzzHandle hands one arbitrary client message to a conn subscribed to
-// "fuzz" and checks every frame that comes back (checkOutbound). handle runs
-// on readPump's goroutine and nothing recovers there, so a message that made
-// it panic would take down the whole server, and anyone with an API key can
-// send one.
+// "fuzz" and checks every frame that comes back (checkOutbound), once for a key
+// with full access and once for one that may only listen, to channels whose name
+// starts with "fuzz". handle runs on readPump's goroutine and nothing recovers
+// there, so a message that made it panic would take down the whole server, and
+// anyone with an API key can send one.
 //
 // go test runs the seeds below. CONTRIBUTING.md says how to search for other
 // inputs and what to do with one that fails.
@@ -56,6 +57,12 @@ func FuzzHandle(f *testing.F) {
 		subscribe("_internal"),
 		subscribe("_wirefan-stats"),
 		`{"type":"publish","channel":"_wirefan-stats","data":1}`,
+
+		// Names on either side of what the listen-only key may use.
+		subscribe("fuzz-2"),
+		subscribe("Fuzz"),
+		subscribe("fuz"),
+		`{"type":"publish","channel":"fuz","data":1}`,
 
 		// Names at the length limit, past it, and long enough that echoing one
 		// would pass 1 KiB. The last is the longest error handle can send: 128
@@ -96,44 +103,49 @@ func FuzzHandle(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
+	no := false
+	listenOnly := &auth.Scopes{Publish: &no, ChannelPrefixes: []string{"fuzz"}}
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		// No socket, because handle never touches it, and no rate limits,
-		// because the limiter all inputs share would soon refuse every one of
-		// them. When handle comes to need another field of Conn, set it here
-		// too.
-		c := &Conn{
-			socketID:      "01J8Z4Q0M3W6B9XKAV5T2C7RPD",
-			apiKeyID:      "fuzz-key",
-			send:          newSendQueue(),
-			registry:      registry.NewSyncMap(),
-			signingSecret: secret,
-			replayCache:   auth.NewReplayCache(),
-			fanout:        fanout.NewPerConn(),
-			rateLimit:     rl,
-			keyIPLimit:    rl,
-			keyIPBucket:   "fuzz-key|203.0.113.5",
-			connRate:      rate.NewLimiter(rate.Inf, 0),
-			controlRate:   rate.NewLimiter(rate.Inf, 0),
-			policy:        PolicyDisconnect{},
-			closeReq:      make(chan struct{}, 1),
-			subs:          map[string]*registry.Channel{},
-			limits:        Limits{}.WithDefaults(),
-		}
-		c.handle(context.Background(), []byte(subscribe("fuzz")))
-		if ack := nextFrame(c); !bytes.Contains(ack, []byte(`"subscribed"`)) {
-			t.Fatalf("subscribing to fuzz: got %q, want an ack", ack)
-		}
+		for _, scopes := range []*auth.Scopes{nil, listenOnly} {
+			// No socket, because handle never touches it, and no rate limits,
+			// because the limiter all inputs share would soon refuse every one of
+			// them. When handle comes to need another field of Conn, set it here
+			// too.
+			c := &Conn{
+				socketID:      "01J8Z4Q0M3W6B9XKAV5T2C7RPD",
+				apiKeyID:      "fuzz-key",
+				scopes:        scopes,
+				send:          newSendQueue(),
+				registry:      registry.NewSyncMap(),
+				signingSecret: secret,
+				replayCache:   auth.NewReplayCache(),
+				fanout:        fanout.NewPerConn(),
+				rateLimit:     rl,
+				keyIPLimit:    rl,
+				keyIPBucket:   "fuzz-key|203.0.113.5",
+				connRate:      rate.NewLimiter(rate.Inf, 0),
+				controlRate:   rate.NewLimiter(rate.Inf, 0),
+				policy:        PolicyDisconnect{},
+				closeReq:      make(chan struct{}, 1),
+				subs:          map[string]*registry.Channel{},
+				limits:        Limits{}.WithDefaults(),
+			}
+			c.handle(context.Background(), []byte(subscribe("fuzz")))
+			if ack := nextFrame(c); !bytes.Contains(ack, []byte(`"subscribed"`)) {
+				t.Fatalf("subscribing to fuzz: got %q, want an ack", ack)
+			}
 
-		c.handle(context.Background(), raw)
-		// The conn gets its own events, so every message is answered. Without
-		// this a handle that queued nothing would pass every check.
-		frame := nextFrame(c)
-		if frame == nil {
-			t.Fatalf("no frame came back\nmessage: %q", raw)
-		}
-		for ; frame != nil; frame = nextFrame(c) {
-			checkOutbound(t, raw, frame)
+			c.handle(context.Background(), raw)
+			// The conn gets its own events, so every message is answered. Without
+			// this a handle that queued nothing would pass every check.
+			frame := nextFrame(c)
+			if frame == nil {
+				t.Fatalf("no frame came back\nmessage: %q", raw)
+			}
+			for ; frame != nil; frame = nextFrame(c) {
+				checkOutbound(t, raw, frame, scopes == listenOnly)
+			}
 		}
 	})
 }
@@ -150,9 +162,10 @@ func nextFrame(c *Conn) []byte {
 }
 
 // checkOutbound fails t unless frame, which handle queued for the message raw,
-// is one docs/PROTOCOL.md allows. The rules are written out here rather than
-// taken from handler.go, so that a mistake there shows.
-func checkOutbound(t *testing.T, raw, frame []byte) {
+// is one docs/PROTOCOL.md allows. listenOnly says that the conn's key may only
+// listen, to channels whose name starts with "fuzz". The rules are written out
+// here rather than taken from handler.go, so that a mistake there shows.
+func checkOutbound(t *testing.T, raw, frame []byte, listenOnly bool) {
 	fail := func(why string) {
 		t.Helper()
 		t.Fatalf("%s\nmessage: %q\nframe: %q", why, raw, frame)
@@ -188,8 +201,13 @@ func checkOutbound(t *testing.T, raw, frame []byte) {
 			fail("subscribed to a reserved name")
 		case strings.HasPrefix(name, "private-") || strings.HasPrefix(name, "presence-"):
 			fail("subscribed to a private or presence channel without a valid token")
+		case listenOnly && !strings.HasPrefix(name, "fuzz") && name != "_wirefan-stats":
+			fail("subscribed to a channel the key may not use")
 		}
 	case "event":
+		if listenOnly {
+			fail("event from a key that may not publish")
+		}
 		if got.Channel != "fuzz" {
 			fail("event on a channel the conn is not subscribed to")
 		}

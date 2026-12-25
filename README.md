@@ -126,6 +126,8 @@ curl http://localhost:8080/v1/publish \
 
 Keep the secret on your server. Clients only need the id, and a token for each
 `private-` or `presence-` channel, which your server asks wirefan to sign.
+Whoever has the id can publish as well, unless you
+[make a key that can only listen](docs/DEPLOY.md#a-key-that-can-only-listen).
 
 ## How it works
 

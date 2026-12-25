@@ -44,9 +44,24 @@ exactly what that covers.
   the Caddyfile and saves the previous one as `.bak`. See `docs/DEPLOY.md`,
   step 5. An `--admin-addr` that names its interface, such as
   `[fe80::1%wg0]:6060`, then needs a drop-in, which step 9 has.
+- New API keys get an id that nobody can work out. It came from the same
+  generator as the socket and event ids that clients see, which can be
+  predicted from a few of them, and the id of a key is enough to connect and
+  publish with it. Existing keys keep their id, so replace one if you count on
+  nobody knowing its id.
 
 ### Added
 
+- An API key can be limited when it is created. `POST /v1/keys` takes
+  `scopes`, with `"publish": false` for a key that may only listen and
+  `"channel_prefixes"` for one that may use only some channels. Before, any
+  visitor of a page could publish to the channels the page listens to, because
+  the key id in it is public. A limited key gets the new error code
+  `FORBIDDEN_SCOPE` on a WebSocket and `403` from `/v1/auth/sign` and
+  `/v1/publish` for what it may not do, and the JavaScript client treats that
+  code as final. Existing keys keep full access. "A key that can only listen"
+  in section 6 of `docs/DEPLOY.md` shows how to set this up for a web page, and
+  section 13.2 of `docs/PROTOCOL.md` has the rules.
 - `POST /v1/publish` lets an app server publish with one HTTP request. Before,
   it had to keep a WebSocket open and subscribe to the channel first. The
   request takes the id and the secret of an API key, as `/v1/auth/sign` does,
@@ -134,6 +149,11 @@ exactly what that covers.
 
 ### Changed
 
+- The first start of this version migrates the key database, and older
+  versions refuse to open it after that. Going back to one needs the copy from
+  before the upgrade, which `deploy.sh` makes: see "Manual rollback" in section
+  7 of `docs/DEPLOY.md`. If you upgrade without `deploy.sh`, copy the database
+  first (section 8).
 - Passing an extra argument to `wirefan` is now an error that names the
   argument. Flags stop at the first non-flag argument, so before this every
   flag after one (for example `--allowed-origins a.com b.com --dev`, written

@@ -26,10 +26,14 @@ import (
 )
 
 // maxAdminBodyBytes caps inbound JSON for admin POST handlers. The admin
-// surface only takes `{"name": "..."}`-shaped payloads, so 64 KiB is two
-// orders of magnitude above legitimate use and well below the heap pressure
+// surface only takes the name of a key and its scopes, a few KiB at most, so
+// 64 KiB is well above legitimate use and well below the heap pressure
 // an attacker could induce by spamming /v1/keys with multi-MB bodies.
 const maxAdminBodyBytes = 1 << 16
+
+// maxScopePrefixes caps the channel_prefixes of a key, because every subscribe
+// and publish on the key is compared with all of them.
+const maxScopePrefixes = 32
 
 // RestDeps bundles dependencies for the REST endpoints. Registry, Fanout,
 // RateLimit, Limits and Draining are for /v1/publish; the fields mirror
@@ -64,14 +68,15 @@ func NewRestHandler(deps RestDeps) *RestHandler {
 // for a dictionary attack to exploit. The hash is still server-internal
 // and has no business appearing in an admin list response.
 type keyView struct {
-	ID        string     `json:"id"`
-	Name      string     `json:"name"`
-	CreatedAt time.Time  `json:"created_at"`
-	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	ID        string       `json:"id"`
+	Name      string       `json:"name"`
+	Scopes    *auth.Scopes `json:"scopes,omitempty"` // absent for a key with full access
+	CreatedAt time.Time    `json:"created_at"`
+	RevokedAt *time.Time   `json:"revoked_at,omitempty"`
 }
 
 func toKeyView(k store.Key) keyView {
-	return keyView{ID: k.ID, Name: k.Name, CreatedAt: k.CreatedAt, RevokedAt: k.RevokedAt}
+	return keyView{ID: k.ID, Name: k.Name, Scopes: k.Scopes, CreatedAt: k.CreatedAt, RevokedAt: k.RevokedAt}
 }
 
 // Register mounts both public and admin endpoints on a single mux. Kept
@@ -151,6 +156,8 @@ func (h *RestHandler) create(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 	var body struct {
 		Name string `json:"name"`
+		// Raw, so that null is refused and not taken for a key without scopes.
+		Scopes json.RawMessage `json:"scopes"`
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -158,13 +165,21 @@ func (h *RestHandler) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	var scopes *auth.Scopes
+	if body.Scopes != nil {
+		var err error
+		if scopes, err = parseScopes(body.Scopes); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	secret, err := auth.GenerateSecret()
 	if err != nil {
 		slog.Error("rest: generate secret", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	k, err := h.deps.Store.CreateKey(r.Context(), body.Name, auth.HashSecret(secret))
+	k, err := h.deps.Store.CreateScopedKey(r.Context(), body.Name, auth.HashSecret(secret), scopes)
 	if err != nil {
 		slog.Error("rest: create key", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -172,6 +187,28 @@ func (h *RestHandler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	audit(r, slog.LevelInfo, "key.create", "key_id", k.ID, "name", sanitizeLogValue(k.Name))
 	writeJSON(w, http.StatusCreated, map[string]string{"id": k.ID, "name": k.Name, "secret": secret})
+}
+
+// parseScopes reads the scopes of a new key. The error says what is wrong with
+// them, for the caller to read.
+func parseScopes(raw []byte) (*auth.Scopes, error) {
+	s, err := auth.ParseScopes(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.ChannelPrefixes) > maxScopePrefixes {
+		return nil, fmt.Errorf("channel_prefixes has more than %d prefixes", maxScopePrefixes)
+	}
+	// A prefix that no channel name can start with is a mistake as well.
+	for i, p := range s.ChannelPrefixes {
+		if err := conn.ValidateChannelName(p); err != nil {
+			return nil, fmt.Errorf("channel_prefixes[%d]: %w", i, err)
+		}
+		if conn.ChannelReserved(p) {
+			return nil, fmt.Errorf("channel_prefixes[%d] starts with _, which is reserved for server use", i)
+		}
+	}
+	return s, nil
 }
 
 func (h *RestHandler) list(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +274,8 @@ func (h *RestHandler) authKey(w http.ResponseWriter, r *http.Request) (store.Key
 
 func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
-	if _, ok := h.authKey(w, r); !ok {
+	k, ok := h.authKey(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -261,6 +299,12 @@ func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: channel must be a valid private- or presence- channel name", http.StatusBadRequest)
 		return
 	}
+	// A key that may only listen can sign: a token lets a socket subscribe, and
+	// what that socket may publish is up to the key it was opened with.
+	if !k.Scopes.AllowsChannel(body.Channel) {
+		http.Error(w, "this API key may not use this channel", http.StatusForbidden)
+		return
+	}
 	tok, err := auth.SignToken(h.deps.SigningSecret, body.SocketID, body.Channel, time.Now().Add(5*time.Minute))
 	if err != nil {
 		slog.Error("rest: sign token", "err", err)
@@ -271,9 +315,10 @@ func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
 }
 
 // publish sends one event for an app server that has no WebSocket open. The
-// secret of a key can sign a token for every channel, so a private- or presence-
-// channel asks for nothing more here. As on a socket, the rate limit comes last,
-// so a request that another check refuses costs the key nothing.
+// secret of a key can sign a token for every channel the key may use, so a
+// private- or presence- channel asks for nothing more here. As on a socket, the
+// rate limit comes last, so a request that another check refuses costs the key
+// nothing.
 func (h *RestHandler) publish(w http.ResponseWriter, r *http.Request) {
 	if h.deps.Draining != nil && h.deps.Draining() {
 		http.Error(w, "draining", http.StatusServiceUnavailable)
@@ -297,6 +342,14 @@ func (h *RestHandler) publish(w http.ResponseWriter, r *http.Request) {
 	channel, data, err := parsePublish(raw)
 	if err != nil {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !k.Scopes.MayPublish() {
+		http.Error(w, "this API key may not publish", http.StatusForbidden)
+		return
+	}
+	if !k.Scopes.AllowsChannel(channel) {
+		http.Error(w, "this API key may not use this channel", http.StatusForbidden)
 		return
 	}
 	if !h.deps.RateLimit.Allow(k.ID) {

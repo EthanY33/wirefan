@@ -46,7 +46,7 @@ client.close();
 - A resubscribe that fails does not silently cost you the channel. What happens depends on the failure:
   - The connection drops again mid-restore: the channel is kept and the next connection restores it (no `error` event; `disconnected` already told you).
   - A transient failure (the ack times out, the server answers `RATE_LIMITED` or `RATE_LIMITED_CONN` because a reconnect herd hit its rate limit, the server answers `SUBSCRIBE_FAILED` because the subscribe lost a race with its channel cleanup, your `authorize()` throws or does not settle within `authorizeTimeoutMs`, or a code this client does not know): the client emits `error`, keeps the channel, and retries on the same connection with the reconnect backoff curve. Once a retry lands, the channel gets its own `resubscribed` event. Retries stop when the connection drops (the next connection starts over), when you unsubscribe, or on `close()`.
-  - A definitive refusal (`AUTH_FAILED`, `AUTH_REPLAYED`, `RESERVED_CHANNEL`, `BAD_CHANNEL`, any `LIMIT_*` code): the client emits `error` and drops the channel; its handlers stop and its `Subscription.active` turns false for good (subscribing again returns a new handle).
+  - A definitive refusal (`AUTH_FAILED`, `AUTH_REPLAYED`, `RESERVED_CHANNEL`, `FORBIDDEN_SCOPE`, `BAD_CHANNEL`, any `LIMIT_*` code): the client emits `error` and drops the channel; its handlers stop and its `Subscription.active` turns false for good (subscribing again returns a new handle).
 - The server issues a fresh `socket_id` per connection and subscribe tokens are single-use and socket-bound, so the client re-invokes your `authorize` callback for every `private-`/`presence-` resubscribe. Never cache tokens. This holds even when the drop lands while an `authorize()` call is still in flight: the stale attempt is abandoned (a connection-epoch check stops its token from ever reaching the new socket) and the resubscribe fetches a fresh token bound to the new `socket_id`.
 - If that interrupted attempt was your own `subscribe()` call and the client has reconnected by the time it fails, the call adopts the resubscribe instead of rejecting: it resolves with your handler attached once the channel is confirmed on the new connection, or rejects with the refusal if the server turns it down (the same error the `error` event reports, even when the refusal lands before the interrupted attempt fails). It rejects with `ConnectionClosedError` only when the client is not connected again yet, and then your handler is removed.
 - An explicit `close()` never reconnects and is terminal: construct a new client to connect again.
@@ -73,7 +73,7 @@ import { tokenRoute } from "./token-route.mjs";
 
 export const POST = tokenRoute({
   url: "https://relay.example.com",
-  keyId: process.env.WIREFAN_KEY_ID, // the key the browser connects with
+  keyId: process.env.WIREFAN_KEY_ID, // the browser can connect with another key
   keySecret: process.env.WIREFAN_KEY_SECRET,
   canJoin: async (request, channel) => {
     const user = await currentUser(request); // your own login check
@@ -82,7 +82,7 @@ export const POST = tokenRoute({
 });
 ```
 
-`canJoin` is your access check. Only `true` lets the user in, who can then read the channel and publish on it. For anything else the route answers `403` without asking wirefan. When wirefan gives it no token it answers `502`, with wirefan's status in the body. The same route runs anywhere a route takes a `Request` and returns a `Response`, for example on Bun, Deno or Cloudflare Workers. Express passes `req` and `res` instead, so there, after `express.json()`, call it with `new Request("http://localhost", { method: "POST", headers: req.headers, body: JSON.stringify(req.body) })` and copy the status, headers and body of its answer to `res`.
+`canJoin` is your access check. Only `true` lets the user in, who can then read the channel, and publish on it unless the browser's key may only listen. For anything else the route answers `403` without asking wirefan. When wirefan gives it no token it answers `502`, with wirefan's status in the body. The same route runs anywhere a route takes a `Request` and returns a `Response`, for example on Bun, Deno or Cloudflare Workers. Express passes `req` and `res` instead, so there, after `express.json()`, call it with `new Request("http://localhost", { method: "POST", headers: req.headers, body: JSON.stringify(req.body) })` and copy the status, headers and body of its answer to `res`.
 
 In the browser, give the client a callback that calls the route:
 
@@ -122,6 +122,8 @@ const { id } = await res.json(); // the id that subscribers see as ev.id
 ```
 
 This works on every channel, also on `private-` and `presence-` ones, without a token and without subscribing. Do it only on your server, because the secret must never reach the browser. A `429` means that the API key is over its rate limit, which it shares with every client that connects with the same id; wait for the number of seconds in `Retry-After` and send it again. [docs/PROTOCOL.md](../../docs/PROTOCOL.md) section 13.1 has all the answers. The server has to be newer than 1.0.2.
+
+If only your server publishes, connect the browser with another key that may only listen. Everybody can read the key id in a page, and with the id of a key that has full access they can publish too. [docs/DEPLOY.md](../../docs/DEPLOY.md) section 6 ("A key that can only listen") has the steps. On such a key `publish()` gets `FORBIDDEN_SCOPE` on the `error` event.
 
 ## Events
 

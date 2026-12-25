@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -79,12 +80,17 @@ var goodDatabases = []struct {
 	{
 		"current",
 		func(t *testing.T, path string) { makeKeyDatabase(t, path, 3) },
-		Info{SchemaVersion: 1, SupportedVersion: 1, Keys: 3},
+		Info{SchemaVersion: newestVersion, SupportedVersion: newestVersion, Keys: 3},
 	},
 	{
 		"v0.2.0",
 		func(t *testing.T, path string) { makeV020Database(t, path) },
-		Info{SchemaVersion: 0, SupportedVersion: 1, Keys: 1},
+		Info{SchemaVersion: 0, SupportedVersion: newestVersion, Keys: 1},
+	},
+	{
+		"version 1",
+		func(t *testing.T, path string) { makeVersionDatabase(t, path, 1) },
+		Info{SchemaVersion: 1, SupportedVersion: newestVersion, Keys: 1},
 	},
 }
 
@@ -151,7 +157,7 @@ var badDatabases = []struct {
 			makeKeyDatabase(t, path, 3)
 			execRaw(t, path, `PRAGMA user_version = 999`)
 		},
-		"schema version 999 is newer than this binary supports (max 1)",
+		fmt.Sprintf("schema version 999 is newer than this binary supports (max %d)", newestVersion),
 	},
 }
 
@@ -276,7 +282,7 @@ func TestBackupLiveStore(t *testing.T) {
 	if err := Backup(ctx, src, dest); err != nil {
 		t.Fatalf("Backup: %v", err)
 	}
-	want := Info{SchemaVersion: 1, SupportedVersion: 1, Keys: len(committed)}
+	want := Info{SchemaVersion: newestVersion, SupportedVersion: newestVersion, Keys: len(committed)}
 	for _, path := range []string{src, dest} {
 		if got, err := Check(ctx, path); err != nil || got != want {
 			t.Errorf("Check(%s) = %+v, %v, want %+v", filepath.Base(path), got, err, want)
@@ -357,7 +363,7 @@ func TestBackupThroughSymlink(t *testing.T) {
 	if err := Backup(ctx, link, dest); err != nil {
 		t.Fatalf("Backup: %v", err)
 	}
-	want := Info{SchemaVersion: 1, SupportedVersion: 1, Keys: 1}
+	want := Info{SchemaVersion: newestVersion, SupportedVersion: newestVersion, Keys: 1}
 	if got, err := Check(ctx, dest); err != nil || got != want {
 		t.Errorf("Check(backup) = %+v, %v, want %+v", got, err, want)
 	}

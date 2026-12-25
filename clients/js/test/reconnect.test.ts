@@ -1307,6 +1307,7 @@ describe("resubscribe failures", () => {
     "AUTH_FAILED",
     "AUTH_REPLAYED",
     "RESERVED_CHANNEL",
+    "FORBIDDEN_SCOPE",
     "BAD_CHANNEL",
     "LIMIT_CHANNELS",
     "LIMIT_SUBSCRIBERS",
