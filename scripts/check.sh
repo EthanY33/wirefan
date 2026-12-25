@@ -5,7 +5,8 @@
 #
 # Left to CI: the one test that -short skips, which holds a connection open for
 # 65 seconds, govulncheck, which a new advisory can fail with no change here, and
-# the shellcheck step, because not every machine has it.
+# the shellcheck step, because not every machine has it. The systemd-unit job is
+# left to CI too, because it installs a service as root.
 cd "$(dirname "$0")/.." || exit 1
 export NO_COLOR=1 # color codes would eat the space the Stop hook has for errors
 

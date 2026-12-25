@@ -272,6 +272,40 @@ of the script), typically done well under a minute later, provided DNS
 `sudo journalctl -u caddy -n 50 --no-pager` and look for
 `certificate obtained successfully`.
 
+### The systemd sandbox
+
+The unit gives wirefan no capabilities, a file system that is read-only
+apart from `/var/lib/wirefan` and a private `/tmp`, only IPv4 and IPv6
+sockets, and only the system calls an ordinary service needs.
+`systemd-analyze security wirefan.service` rates a unit from 0 to 10, where
+lower is better. With systemd 255, the version in Ubuntu 24.04, it gives:
+
+| Unit | Score |
+|---|---|
+| up to 1.0.2 | 5.8 |
+| after 1.0.2 | 1.3 |
+
+The `systemd-unit` job in CI runs this unit under load on Ubuntu 24.04 and
+fails if its score gets worse.
+
+A server that is already set up keeps its old unit, because `deploy.sh`
+(step 7) replaces only the binary. To get the new one, copy the current
+`deploy/` directory to the server and run
+`sudo ./provision.sh --domain wirefan.example.com` in it again. That keeps
+the installed binary and saves the old unit as `wirefan.service.bak`.
+
+The filter makes any other system call fail with `operation not permitted`.
+If that error turns up in the log, turn the filter off with
+`sudo systemctl edit wirefan`, and please open an issue:
+
+```ini
+[Service]
+SystemCallFilter=
+```
+
+Then run `sudo systemctl restart wirefan`, which disconnects every client. A
+running server keeps the filter it was started with.
+
 ---
 
 ## 6. Verify and mint the first API key
@@ -552,6 +586,18 @@ sudo systemctl edit wirefan
 Ordering waits only for the tunnel's unit to start. If the address still
 arrives a moment later, expect one or two of those 5-second restarts at
 boot before wirefan stays up.
+
+An address that names its interface, such as `fe80::1%wg0`, needs two more
+things. Write the percent sign twice in the unit (`[fe80::1%%wg0]:6060`),
+because systemd reads `%w` as one of its own specifiers. And allow netlink
+sockets, which Go needs to look up the interface. The unit blocks them, so
+wirefan would exit with `bind: invalid argument` on every start. This goes
+into the same drop-in and adds to what the unit already allows:
+
+```ini
+[Service]
+RestrictAddressFamilies=AF_NETLINK
+```
 
 Ad-hoc profiling uses the same listener:
 
