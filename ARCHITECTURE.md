@@ -26,22 +26,19 @@ make test-race                            # race-detector pass
 `--dev`. The admin Bearer token is never printed: unless
 `WIREFAN_ADMIN_TOKEN` is set, first boot writes it to `var/admin.token`
 (or `$WIREFAN_STATE_DIR/admin.token`) and later boots reuse it; see
-`cmd/wirefan/main.go: resolveAdminToken`. Use it to mint an API key
-against the admin listener:
+`cmd/wirefan/main.go: resolveAdminToken`. `wirefan keys` finds it in the
+same places and mints an API key against the admin listener:
 
 ```bash
-ADMIN=$(cat var/admin.token)
-curl -s -XPOST http://127.0.0.1:6060/v1/keys \
-  -H "Authorization: Bearer $ADMIN" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"dev"}'
-# -> {"id":"01...","name":"dev","secret":"..."}   (id is a ULID, secret is 64 hex chars; the secret is shown once)
+./bin/wirefan keys create --name dev
+# id      01...    (a ULID)
+# secret  ...      (64 hex chars, shown once)
 ```
 
 Open a WebSocket with `websocat` and play with the protocol:
 
 ```bash
-KEY=01...                       # the "id" field from the mint response
+KEY=01...                       # the id from above
 websocat "ws://localhost:8080/v1/connect?key=$KEY"
 > {"type":"subscribe","channel":"chat"}
 > {"type":"publish","channel":"chat","data":{"hello":"world"}}
@@ -57,7 +54,8 @@ The bundled demo client lives at `http://localhost:8080/?key=<id>`
 ```
 wirefan/
 ├── cmd/
-│   ├── wirefan/        main entry: flags (parseFlags), wiring (run), signal handling, `wirefan db` (db.go)
+│   ├── wirefan/        main entry: flags (parseFlags), wiring (run), signal handling; the commands
+│   │                   `wirefan db` (db.go) and `wirefan keys` (keys.go)
 │   └── loadtest/       standalone load generator driven by scripts/bench.sh
 ├── internal/
 │   ├── auth/           API-key secret gen/hash, HMAC subscribe tokens, jti replay cache
@@ -112,10 +110,10 @@ numbers do not).
 **Boot.**
 
 1. `cmd/wirefan/main.go: main`: sets up the SIGINT/SIGTERM-cancelable
-   context. If the first argument is exactly the name of a command (`db`),
-   it runs that command and exits. Otherwise it calls `parseFlags`
-   (`--version` prints and exits) and applies `--log-level` and
-   `--log-format` (`setupLogging`).
+   context. If the first argument is exactly the name of a command (`db`
+   or `keys`), it runs that command and exits. Otherwise it calls
+   `parseFlags` (`--version` prints and exits) and applies `--log-level`
+   and `--log-format` (`setupLogging`).
 2. `cmd/wirefan/main.go: run`: opens the store, resolves the admin token,
    generates the per-boot token-signing secret, picks the registry, the
    backpressure policy and the fanout from their flags, builds the per-key
@@ -293,7 +291,8 @@ only counters end in `_total`.
 | Swap store backend                  | `--store=sqlite\|memory`, `--db-path` (`cmd/wirefan/main.go: openStore`) |
 | Change the key-database schema      | `internal/store/migrate.go: migrations` (append-only, contiguous versions) |
 | Change `wirefan db backup` or `check` | `internal/store/maintenance.go`; arguments and output in `cmd/wirefan/db.go` |
-| Add a command (`wirefan <name>`)    | the switch in `cmd/wirefan/main.go: main`, a line in `commandHelp`, and `docs/COMPATIBILITY.md` |
+| Change `wirefan keys`               | `cmd/wirefan/keys.go`, a client of the admin API; it never opens the key database |
+| Add a command (`wirefan <name>`)    | the switch in `cmd/wirefan/main.go: main`, a line in `commandHelp`, and `docs/COMPATIBILITY.md`; `cmd/wirefan/command.go` has what commands share |
 | Add an admin REST endpoint          | `internal/server/rest.go: RestHandler.RegisterAdmin` (wrap it in `requireAdmin`; if it changes something, log it with `audit`) |
 | Modify shutdown behavior            | `internal/server/server.go: Server.Run` + `internal/hub/hub.go: Drain` |
 | Modify what a key revoke does       | `internal/server/rest.go: revoke` + `internal/hub/hub.go: CloseKey` |
@@ -376,6 +375,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   flags and the per-address limit from the environment on a live connection.
 - `cmd/wirefan/db_test.go`: `wirefan db` messages and exit status, also as
   a process of its own, and that a missing database creates nothing.
+- `cmd/wirefan/keys_test.go`: `wirefan keys` against a server started
+  through `run`, refused and missing admin tokens, and that the token never
+  goes to a proxy.
 - `cmd/loadtest/main_test.go`: runs the load generator as its own process
   against a real upgrade handler and checks its exit codes 0, 2, 3, 5, 6
   and 7 and its `SUMMARY` line. Also checks that a blocked publisher catches

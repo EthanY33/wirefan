@@ -88,16 +88,19 @@ make build            # or: go build -o bin/wirefan ./cmd/wirefan
 `--allowed-origins` is required; `*` and any other pattern that matches every origin (such as `https://*` or `http://*`; scheme-only wildcards are refused too) are only accepted together with `--dev`.
 The admin token is never printed. On first boot wirefan writes it to
 `var/admin.token` (set `WIREFAN_STATE_DIR` to move it, or pass the token in
-`WIREFAN_ADMIN_TOKEN`). Use it to mint an API key on the loopback admin
-listener:
+`WIREFAN_ADMIN_TOKEN`). `wirefan keys` reads it there and mints an API key on
+the loopback admin listener. In a second shell in the same directory:
 
 ```bash
-curl -s -X POST http://127.0.0.1:6060/v1/keys \
-  -H "Authorization: Bearer $(cat var/admin.token)" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"dev"}'
-# {"id":"01...","name":"dev","secret":"..."}
+./bin/wirefan keys create --name dev
+# id      01...
+# secret  ...
 ```
+
+`wirefan keys list` and `wirefan keys revoke <id>` go with it. Releases up to
+v1.0.2 do not have these commands; for those,
+[step 6 of the runbook](docs/DEPLOY.md#6-verify-and-mint-the-first-api-key)
+shows the request to send with `curl`.
 
 Open `http://localhost:8080/?key=<id>` in two tabs to watch a message fan
 out, or point any WebSocket client at `ws://localhost:8080/v1/connect?key=<id>`:

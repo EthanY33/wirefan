@@ -326,14 +326,25 @@ says that the process is running. `/v1/ready` also fails when wirefan cannot
 read its API keys, and while that lasts no new client can connect. It fails
 too when reading them takes longer than a second (step 10).
 
-The admin token was written by wirefan on first boot. Read it on the
-server (it is deliberately never printed by any tooling):
+Mint a key, on the server:
 
 ```bash
-sudo cat /var/lib/wirefan/admin.token
+sudo /usr/local/bin/wirefan keys create --state-dir=/var/lib/wirefan --name=production-app
+# expect: id      01...
+#         secret  <64 hex characters>
 ```
 
-Mint a key, on the server (the admin listener is loopback-only by design):
+The command asks the running wirefan, over the admin listener, which is
+loopback-only by design. It needs `sudo` to read the admin token that wirefan
+wrote on first boot. If you set `WIREFAN_ADMIN_TOKEN` in `/etc/wirefan/env`,
+wirefan uses that token instead, so pass the variable on to the command:
+
+```bash
+sudo sh -c 'set -a; . /etc/wirefan/env; /usr/local/bin/wirefan keys create --name=production-app'
+```
+
+Releases up to v1.0.2 do not have `wirefan keys` and answer with an error
+about `--allowed-origins`. With one of those, send the request yourself:
 
 ```bash
 curl -s -X POST http://127.0.0.1:6060/v1/keys \
@@ -347,21 +358,22 @@ The `secret` is shown **once**; store it in your app's config. It is only
 needed for `private-`/`presence-` channel auth via `POST /v1/auth/sign`;
 plain channels need only the key `id`. Keys persist in SQLite at
 `/var/lib/wirefan/wirefan.db` and survive restarts and upgrades.
-`GET /v1/keys` (same header) lists them, without secrets.
 
-To revoke a key, on the server:
+To list the keys, without their secrets, and to revoke one:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
-    -H "Authorization: Bearer $(sudo cat /var/lib/wirefan/admin.token)" \
-    http://127.0.0.1:6060/v1/keys/<key-id>
-# expect: 204 (404 if no key has that id)
+sudo /usr/local/bin/wirefan keys list --state-dir=/var/lib/wirefan
+sudo /usr/local/bin/wirefan keys revoke --state-dir=/var/lib/wirefan <key-id>
+# expect: revoked
 ```
+
+(Up to v1.0.2: `GET /v1/keys` and `DELETE /v1/keys/<key-id>`, with the same
+header as above.)
 
 Revocation takes effect at once: new connections and sign requests with
 that key are refused with `401`, and sockets already open under it are
 closed with WebSocket close code `1008`, reason `key revoked` (the closes
-run in the background, so they can finish just after the `204`).
+run in the background, so they can finish just after the command does).
 
 End-to-end pub/sub check from your laptop:
 
@@ -928,17 +940,20 @@ how to run and smoke-test it. Two container-specific requirements:
   write:
   `ERROR fatal err="open /var/lib/wirefan/wirefan.db: read schema version: unable to open database file: no such file or directory"`.
 
-Backups work as in step 8, from inside the container. The image has no
-shell, so take the file out with `docker cp`. For a container named
-`wirefan`:
+Mint and revoke keys as in step 6, and take backups as in step 8, but from
+inside the container. The image has no shell, so take a backup out with
+`docker cp`. For a container named `wirefan`:
 
 ```bash
+docker exec wirefan /wirefan keys create --name=production-app
+
 f=wirefan-$(date +%Y%m%d-%H%M%S).db
 docker exec wirefan /wirefan db backup /tmp/$f && docker cp wirefan:/tmp/$f .
 ```
 
-`--db-path` is not needed here, because the image sets `WIREFAN_STATE_DIR`.
-The copies in the container's `/tmp` go away when the container is replaced.
+`--state-dir` and `--db-path` are not needed here, because the image sets
+`WIREFAN_STATE_DIR`. The copies in the container's `/tmp` go away when the
+container is replaced.
 
 ## Appendix B: no public IP? Cloudflare Tunnel
 

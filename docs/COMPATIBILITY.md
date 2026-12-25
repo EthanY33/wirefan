@@ -57,9 +57,13 @@ release, with a published schedule for retiring `v1`.
   `WIREFAN_TRUSTED_PROXIES`, `WIREFAN_IP_CAP`, `WIREFAN_KEY_IP_RATE`,
   `WIREFAN_KEY_IP_BURST`.
 - Their default values.
-- The commands `wirefan db backup [--db-path FILE] DEST` and
-  `wirefan db check FILE`: their names, their arguments and their exit
+- These commands: their names, flags, arguments, default values and exit
   status, which is 0 if they did what was asked and 1 if not.
+  - `wirefan db backup [--db-path FILE] DEST` and `wirefan db check FILE`.
+  - `wirefan keys create --name NAME`, `wirefan keys list` and
+    `wirefan keys revoke ID`, all with `--admin-addr` and `--state-dir`.
+    With `--json`, `create` and `list` print what `POST /v1/keys` and
+    `GET /v1/keys` answer.
 
 Minor releases may add commands, flags and variables.
 
@@ -85,7 +89,8 @@ Minor releases may add commands, flags and variables.
 
 - Go packages under `internal/`. They cannot be imported from outside the
   module and change freely.
-- Log line wording and structure, and the wording of what commands print.
+- Log line wording and structure, and the wording and layout of what commands
+  print without `--json`.
 - Performance characteristics. Numbers in
   [`BENCHMARKS.md`](BENCHMARKS.md) describe one measured setup.
 - The embedded demo page served at `/`.

@@ -58,10 +58,6 @@ docker run --rm --name wirefan \
 # Then in another shell:
 curl -i http://localhost:8080/v1/health    # 200, body "ok"
 
-# Mint a key (the admin token is persisted inside the container, never
-# printed; distroless has no shell, so read it with docker cp):
-docker cp wirefan:/var/lib/wirefan/admin.token ./admin.token
-curl -s -X POST http://127.0.0.1:6060/v1/keys \
-    -H "Authorization: Bearer $(cat admin.token)" \
-    -d '{"name":"smoke"}'
+# Mint a key. Inside the container the command finds the admin token itself:
+docker exec wirefan /wirefan keys create --name smoke    # an id and a secret
 ```

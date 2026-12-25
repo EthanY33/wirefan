@@ -287,57 +287,23 @@ func TestParseKeyIPLimit(t *testing.T) {
 	}
 }
 
-// serveFlags runs a server with the given flags, and with listeners and an
-// in-memory key store of its own. It mints an API key there and returns a func
-// that opens a connection with it.
+// serveFlags runs a server with the given flags, mints an API key there and
+// returns a func that opens a connection with it.
 func serveFlags(t *testing.T, flags ...string) func() *websocket.Conn {
 	t.Helper()
-	t.Setenv("WIREFAN_STATE_DIR", t.TempDir())
-	t.Setenv("WIREFAN_ADMIN_TOKEN", "test-admin-token")
-	pubAddr, admAddr := freeAddr(t), freeAddr(t)
-	cfg, err := parseFlags(append([]string{
-		"--allowed-origins=https://example.com", "--store=memory", "--listen=" + pubAddr, "--admin-addr=" + admAddr,
-	}, flags...))
-	if err != nil {
-		t.Fatal(err)
+	public, admin := startServer(t, flags...)
+	got := runKeysCommand("create", "--admin-addr", admin, "--name", "t", "--json")
+	var key struct{ ID string }
+	if err := json.Unmarshal([]byte(got.stdout), &key); err != nil {
+		t.Fatalf("mint key: %+v (%v)", got, err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, cfg) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
-	waitHealthy(t, pubAddr)
-
-	req, err := http.NewRequest(http.MethodPost, "http://"+admAddr+"/v1/keys", strings.NewReader(`{"name":"t"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer test-admin-token")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("mint key: %v", err)
-	}
-	var key struct {
-		ID string `json:"id"`
-	}
-	err = json.NewDecoder(resp.Body).Decode(&key)
-	_ = resp.Body.Close()
-	if err != nil || key.ID == "" {
-		t.Fatalf("mint key: status %d, id %q, err %v", resp.StatusCode, key.ID, err)
-	}
-
 	return func() *websocket.Conn {
 		t.Helper()
-		c, _, err := websocket.Dial(ctx, "ws://"+pubAddr+"/v1/connect?key="+key.ID, nil)
+		c, err := connect(context.Background(), public, key.ID)
 		if err != nil {
-			t.Fatalf("dial: %v", err)
+			t.Fatalf("connect: %v", err)
 		}
 		t.Cleanup(func() { _ = c.CloseNow() })
-		if _, _, err := c.Read(ctx); err != nil {
-			t.Fatalf("hello: %v", err)
-		}
 		return c
 	}
 }

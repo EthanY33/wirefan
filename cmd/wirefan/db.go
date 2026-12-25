@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,26 +21,15 @@ const dbHelp = `Usage:
         FILE is only read.
 `
 
-// errDBUsage ends every error about the arguments themselves.
-var errDBUsage = errors.New("see wirefan db --help")
-
 // dbCommand runs `wirefan db` with the arguments after it and returns the exit
 // status: 0 if it did what was asked, 1 if not.
 func dbCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	err := runDB(ctx, args, stdout)
-	if errors.Is(err, flag.ErrHelp) {
-		_, err = fmt.Fprint(stdout, dbHelp)
-	}
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, "wirefan db:", err)
-		return 1
-	}
-	return 0
+	return finish("db", dbHelp, runDB(ctx, args, stdout), stdout, stderr)
 }
 
 func runDB(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("missing command; %w", errDBUsage)
+		return usagef("missing command")
 	}
 	switch args[0] {
 	case "backup":
@@ -51,7 +39,7 @@ func runDB(ctx context.Context, args []string, stdout io.Writer) error {
 	case "help", "-h", "-help", "--help":
 		return flag.ErrHelp
 	default:
-		return fmt.Errorf("unknown command %q; %w", args[0], errDBUsage)
+		return usagef("unknown command %q", args[0])
 	}
 }
 
@@ -60,7 +48,7 @@ func runDB(ctx context.Context, args []string, stdout io.Writer) error {
 func dbBackup(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("wirefan db backup", flag.ContinueOnError)
 	dbPath := fs.String("db-path", "", "")
-	dest, err := oneArg(fs, args, "DEST")
+	rest, err := parseArgs(fs, args, "DEST")
 	if err != nil {
 		return err
 	}
@@ -71,7 +59,7 @@ func dbBackup(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	dest, err = filepath.Abs(dest)
+	dest, err := filepath.Abs(rest[0])
 	if err != nil {
 		return err
 	}
@@ -79,10 +67,11 @@ func dbBackup(ctx context.Context, args []string) error {
 }
 
 func dbCheck(ctx context.Context, args []string, stdout io.Writer) error {
-	file, err := oneArg(flag.NewFlagSet("wirefan db check", flag.ContinueOnError), args, "FILE")
+	rest, err := parseArgs(flag.NewFlagSet("wirefan db check", flag.ContinueOnError), args, "FILE")
 	if err != nil {
 		return err
 	}
+	file := rest[0]
 	path, err := filepath.Abs(file)
 	if err != nil {
 		return err
@@ -94,20 +83,4 @@ func dbCheck(ctx context.Context, args []string, stdout io.Writer) error {
 	_, err = fmt.Fprintf(stdout, "%s: ok\nschema version: %d\nnewest supported by this binary: %d\nkeys: %d\n",
 		file, info.SchemaVersion, info.SupportedVersion, info.Keys)
 	return err
-}
-
-// oneArg parses args with fs and returns the one argument that has to follow
-// the flags. name is what dbHelp calls it.
-func oneArg(fs *flag.FlagSet, args []string, name string) (string, error) {
-	fs.SetOutput(io.Discard) // dbCommand prints the error, or dbHelp
-	if err := fs.Parse(args); err != nil {
-		return "", fmt.Errorf("%w; %w", err, errDBUsage)
-	}
-	if fs.NArg() == 0 {
-		return "", fmt.Errorf("missing %s; %w", name, errDBUsage)
-	}
-	if fs.NArg() > 1 {
-		return "", fmt.Errorf("unexpected argument %q: flags go before %s and nothing goes after it; %w", fs.Arg(1), name, errDBUsage)
-	}
-	return fs.Arg(0), nil
 }

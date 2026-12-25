@@ -72,6 +72,7 @@ type appConfig struct {
 const commandHelp = `
 Commands, each with its own --help:
   wirefan db    back up or check the key database
+  wirefan keys  create, list or revoke API keys
 `
 
 func main() {
@@ -87,6 +88,9 @@ func main() {
 		case "db":
 			signal.Ignore(syscall.SIGPIPE)
 			os.Exit(dbCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
+		case "keys":
+			signal.Ignore(syscall.SIGPIPE)
+			os.Exit(keysCommand(ctx, os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	cfg, err := parseFlags(os.Args[1:])
@@ -320,27 +324,14 @@ func run(ctx context.Context, cfg appConfig) error {
 // freshly-generated token at slog.Info on every boot, which leaked it to
 // journald / container stdout / log aggregators.
 func resolveAdminToken() (string, error) {
-	if t := os.Getenv("WIREFAN_ADMIN_TOKEN"); t != "" {
-		return t, nil
+	t, tokenPath, err := findAdminToken(stateDirPath())
+	if err != nil || t != "" {
+		return t, err
 	}
-	stateDir, err := ensureStateDir()
-	if err != nil {
+	if _, err := ensureStateDir(); err != nil {
 		return "", err
 	}
-	tokenPath := filepath.Join(stateDir, "admin.token")
-	if data, err := os.ReadFile(tokenPath); err == nil {
-		t := string(data)
-		// Trim trailing newline if the file was hand-edited.
-		for len(t) > 0 && (t[len(t)-1] == '\n' || t[len(t)-1] == '\r' || t[len(t)-1] == ' ') {
-			t = t[:len(t)-1]
-		}
-		if t != "" {
-			return t, nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	t, err := auth.GenerateSecret()
+	t, err = auth.GenerateSecret()
 	if err != nil {
 		return "", err
 	}
@@ -349,6 +340,22 @@ func resolveAdminToken() (string, error) {
 	}
 	slog.Info("admin token written", "path", tokenPath)
 	return t, nil
+}
+
+// findAdminToken is the half of resolveAdminToken that only reads, for
+// `wirefan keys` to share. source says where the token is from. When there is
+// no token yet, token is empty and source is the file that would hold it.
+func findAdminToken(stateDir string) (token, source string, err error) {
+	if t := os.Getenv("WIREFAN_ADMIN_TOKEN"); t != "" {
+		return t, "$WIREFAN_ADMIN_TOKEN", nil
+	}
+	source = filepath.Join(stateDir, "admin.token")
+	data, err := os.ReadFile(source)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", source, err
+	}
+	// Trim trailing newline if the file was hand-edited.
+	return strings.TrimRight(string(data), "\n\r "), source, nil
 }
 
 // stateDirPath is the state directory: $WIREFAN_STATE_DIR, falling back to

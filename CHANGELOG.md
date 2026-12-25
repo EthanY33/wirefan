@@ -80,6 +80,12 @@ exactly what that covers.
   `wirefan_messages_dropped_total` is on `/metrics` from the start, with the
   value 0, so `rate()` and `increase()` no longer miss the first refusal or
   drop.
+- `wirefan keys create --name NAME`, `wirefan keys list` and
+  `wirefan keys revoke ID` manage API keys on a running server, so the admin
+  API no longer needs a `curl` request written by hand. They find the admin
+  token where the server keeps it and never print it. `--json` prints the
+  server's answer for a script. In the Docker image,
+  `docker exec wirefan /wirefan keys create --name app` works as it is.
 - `wirefan db backup [--db-path FILE] DEST` copies the key database to a new
   file while the server keeps running, and checks the copy.
   `wirefan db check FILE` says whether a file is an intact key database that
