@@ -145,6 +145,45 @@ describe.skipIf(!binary)("integration: real wirefan server", () => {
     }
   });
 
+  it("listens and cannot publish with a key that may only listen", async () => {
+    const { id } = await server.createKey("page", { publish: false, channel_prefixes: ["itest-news"] });
+    const page = new WirefanClient({ url: baseUrl, key: id, reconnect: false });
+    const app = new WirefanClient({ url: baseUrl, key: keyId, reconnect: false });
+    /** Subscribes and resolves with everything received once "real" is there. */
+    const listen = async (client: WirefanClient): Promise<{ received: Promise<unknown[]> }> => {
+      const seen: unknown[] = [];
+      let done!: (events: unknown[]) => void;
+      const received = new Promise<unknown[]>((resolveEv) => (done = resolveEv));
+      await client.connect();
+      await client.subscribe("itest-news-eu", (ev) => {
+        seen.push(ev.data);
+        if (ev.data === "real") done(seen);
+      });
+      return { received };
+    };
+    try {
+      const atPage = await listen(page);
+      const atApp = await listen(app);
+
+      const refused = new Promise<Error>((resolveEv) => page.on("error", resolveEv));
+      page.publish("itest-news-eu", "forged");
+      expect(await refused).toMatchObject({ code: "FORBIDDEN_SCOPE", op: "publish", channel: "itest-news-eu" });
+      app.publish("itest-news-eu", "real");
+      expect(await atPage.received).toEqual(["real"]);
+      expect(await atApp.received).toEqual(["real"]);
+
+      const elsewhere = await page.subscribe("itest-other").then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(elsewhere).toBeInstanceOf(WirefanError);
+      expect((elsewhere as WirefanError).code).toBe("FORBIDDEN_SCOPE");
+    } finally {
+      page.close();
+      app.close();
+    }
+  });
+
   it("reconnects with a fresh socket_id and resubscribes after a server restart", async () => {
     const client = new WirefanClient({
       url: baseUrl,

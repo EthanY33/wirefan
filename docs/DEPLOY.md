@@ -344,11 +344,12 @@ sudo sh -c 'set -a; . /etc/wirefan/env; /usr/local/bin/wirefan keys create --nam
 ```
 
 Releases up to v1.0.2 do not have `wirefan keys` and answer with an error
-about `--allowed-origins`. With one of those, send the request yourself:
+about `--allowed-origins`. With one of those, send the request yourself, as
+"Requests to the admin API" below explains:
 
 ```bash
-curl -s -X POST http://127.0.0.1:6060/v1/keys \
-    -H "Authorization: Bearer $(sudo cat /var/lib/wirefan/admin.token)" \
+sudo sed 's/^/Authorization: Bearer /' /var/lib/wirefan/admin.token |
+    curl -s -H @- -X POST http://127.0.0.1:6060/v1/keys \
     -H "Content-Type: application/json" \
     -d '{"name":"production-app"}'
 # expect: {"id":"01...","name":"production-app","secret":"<hex>"}
@@ -358,8 +359,9 @@ The `secret` is shown **once**; store it in the config of your app server,
 which needs it to sign tokens for `private-`/`presence-` channels
 (`POST /v1/auth/sign`) and to publish without a WebSocket
 (`POST /v1/publish`). Browsers connect with the key `id` alone and must never
-get the secret. Keys persist in SQLite at `/var/lib/wirefan/wirefan.db` and
-survive restarts and upgrades.
+get the secret. With the `id` of this key a browser can publish as well. "A key
+that can only listen" below shows how to prevent that. Keys persist in SQLite
+at `/var/lib/wirefan/wirefan.db` and survive restarts and upgrades.
 
 To list the keys, without their secrets, and to revoke one:
 
@@ -409,6 +411,78 @@ export WIREFAN_KEY_SECRET
 Releases up to v1.0.2 have neither command.
 
 The wire protocol for real clients is in `docs/PROTOCOL.md`.
+
+### Requests to the admin API
+
+`wirefan keys` does not cover everything that the admin listener can do. The
+rest takes a request that you send with `curl`, on the server. The commands
+below start with this line:
+
+```bash
+sudo sed 's/^/Authorization: Bearer /' /var/lib/wirefan/admin.token |
+```
+
+It hands the admin token to `curl -H @-` on standard input. In an argument of
+`curl`, every user of the server could read it in the process list. The answer
+`unauthorized` means that this was not the right token. Then use one of these
+lines instead:
+
+- If you set `WIREFAN_ADMIN_TOKEN` in `/etc/wirefan/env`, the token is there and
+  not in `admin.token`. With Docker, put in the full path of the file that you
+  gave to `--env-file`:
+
+  ```bash
+  sudo sh -c '. /etc/wirefan/env; echo "Authorization: Bearer $WIREFAN_ADMIN_TOKEN"' |
+  ```
+
+- If wirefan runs in Docker (Appendix A) without that variable, `admin.token` is
+  in the container, here one named `wirefan`:
+
+  ```bash
+  docker cp wirefan:/var/lib/wirefan/admin.token - | tar -xOf - | sed 's/^/Authorization: Bearer /' |
+  ```
+
+### A key that can only listen
+
+Everybody who opens a web page can read the key id in it. If that key has full
+access, as the one above has, they can also publish to every channel they can
+subscribe to, and your other visitors cannot tell those events from yours. If
+the visitors of your page only have to listen, use two keys:
+
+1. Make a key for the page that cannot publish. `wirefan keys create` has no
+   option for that, so send the request yourself, on the server. "Requests to
+   the admin API" above explains its first line:
+
+   ```bash
+   sudo sed 's/^/Authorization: Bearer /' /var/lib/wirefan/admin.token |
+       curl -s -H @- -X POST http://127.0.0.1:6060/v1/keys \
+       -H "Content-Type: application/json" \
+       -d '{"name":"web-page","scopes":{"publish":false,"channel_prefixes":["public-news-","private-user-"]}}'
+   # expect: {"id":"01...","name":"web-page","secret":"<hex>"}
+   ```
+
+   The page only gets the `id`. Nobody needs the secret of this key.
+2. Make a key with full access for your app server, as above. It publishes
+   with `POST /v1/publish` and signs the tokens for `private-` and `presence-`
+   channels, which work on the connections of the page's key too.
+3. If the page had a key with full access until now, revoke that key as soon as
+   the page has the new `id` and the app server has a key of its own.
+
+Keep the `id` of the app server's key out of everything that a browser loads,
+not only its secret. Channel names belong to the whole server and not to a key,
+so whoever knows the `id` of any key with full access can publish to every
+channel that your page lets them read. That is also why the old key has to be
+revoked: its `id` was public.
+
+`channel_prefixes` lists how the names of the channels start that the key may
+use. End each prefix with a separator, because `public-news` would allow
+`public-newsletter` too. Leave the list out to allow every channel, or leave
+`publish` out for a key that may publish to the channels in the list. Scopes
+cannot be changed later, so make another key if you need other ones.
+`wirefan keys list --json` shows the scopes of each key, and section 13.2 of
+`docs/PROTOCOL.md` has the rules.
+
+Releases up to v1.0.2 answer `400` to a request with `scopes`.
 
 ---
 
@@ -994,6 +1068,10 @@ docker exec wirefan /wirefan db backup /tmp/$f && docker cp wirefan:/tmp/$f .
 `--state-dir` and `--db-path` are not needed here, because the image sets
 `WIREFAN_STATE_DIR`. The copies in the container's `/tmp` go away when the
 container is replaced.
+
+The image has no `curl` either. So send the requests of step 6 that need it from
+the host. "Requests to the admin API" there has the line that reads the admin
+token out of the container.
 
 ## Appendix B: no public IP? Cloudflare Tunnel
 

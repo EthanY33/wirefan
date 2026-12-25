@@ -1101,6 +1101,67 @@ func TestAddressRefusalSpendsNoKeyBudget(t *testing.T) {
 	}
 }
 
+// TestScopes covers a conn whose API key may not do everything. What the key's
+// scopes forbid gets FORBIDDEN_SCOPE, whether or not the conn is on the channel
+// or has a token for it.
+func TestScopes(t *testing.T) {
+	no := false
+	deps := func(scopes *auth.Scopes, requests int) Deps {
+		return Deps{
+			Scopes:        scopes,
+			Registry:      registry.NewSyncMap(),
+			SigningSecret: "test-signing-secret",
+			Fanout:        fanout.NewPerConn(),
+			RateLimit:     budget(t, requests),
+			KeyIPLimit:    budget(t, requests),
+			Policy:        PolicyDisconnect{},
+			Hub:           hub.New(),
+		}
+	}
+
+	t.Run("listen-only", func(t *testing.T) {
+		c := ready(t, dialPipe(t, deps(&auth.Scopes{Publish: &no}, 100)))
+		join(t, c, "public-x")
+		wantError(t, ask(t, c, "publish", "public-x"), "FORBIDDEN_SCOPE", "publish", "public-x")
+		wantError(t, ask(t, c, "publish", "public-never-held"), "FORBIDDEN_SCOPE", "publish", "public-never-held")
+		wantError(t, ask(t, c, "publish", "_wirefan-stats"), "RESERVED_CHANNEL", "publish", "_wirefan-stats")
+	})
+
+	t.Run("prefixes", func(t *testing.T) {
+		c := ready(t, dialPipe(t, deps(&auth.Scopes{ChannelPrefixes: []string{"public-news-", "private-news-"}}, 100)))
+		join(t, c, "public-news-eu")
+		if got := ask(t, c, "publish", "public-news-eu"); got["type"] != "event" {
+			t.Errorf("publish inside the prefixes: got %+v, want an event", got)
+		}
+		join(t, c, "_wirefan-stats")
+		for _, channel := range []string{"public-newsletter", "Public-news-eu", "private-room"} {
+			for _, typ := range []string{"subscribe", "publish"} {
+				wantError(t, ask(t, c, typ, channel), "FORBIDDEN_SCOPE", typ, channel)
+			}
+			if got := ask(t, c, "unsubscribe", channel); got["type"] != "unsubscribed" {
+				t.Errorf("unsubscribe from %s: got %+v, want an ack", channel, got)
+			}
+		}
+		wantError(t, ask(t, c, "subscribe", "_internal"), "RESERVED_CHANNEL", "subscribe", "_internal")
+		// Being allowed to use a private channel is not a token for it.
+		wantError(t, ask(t, c, "subscribe", "private-news-eu"), "AUTH_FAILED", "subscribe", "private-news-eu")
+	})
+
+	// A page that keeps trying must not use up what everyone on its key shares,
+	// nor its own limits. Room for exactly the three requests that are allowed.
+	t.Run("a refusal spends no budget", func(t *testing.T) {
+		d := deps(&auth.Scopes{Publish: &no, ChannelPrefixes: []string{"public-news-"}}, 3)
+		c, other := ready(t, dialPipe(t, d)), ready(t, dialPipe(t, d))
+		join(t, c, "public-news-eu")
+		for range 300 {
+			wantError(t, ask(t, c, "publish", "public-news-eu"), "FORBIDDEN_SCOPE", "publish", "public-news-eu")
+			wantError(t, ask(t, c, "subscribe", "public-x"), "FORBIDDEN_SCOPE", "subscribe", "public-x")
+		}
+		join(t, c, "public-news-us")
+		join(t, other, "public-news-eu")
+	})
+}
+
 func TestUnsubscribeRoundTrip(t *testing.T) {
 	ws, _ := newTestConn(t, "test-secret")
 	sendJSON(t, ws, map[string]any{"type": "subscribe", "channel": "public-x"})

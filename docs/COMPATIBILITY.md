@@ -22,9 +22,10 @@ Specified in [`PROTOCOL.md`](PROTOCOL.md).
 - Frame types and their fields: `connected`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed`, `publish`, `event`, `error`.
 - Error `code` values and WebSocket close codes. New codes such as
-  `BAD_FRAME` (binary inbound frames refused per `PROTOCOL.md` §2) are
-  additive in minor releases; clients already treat an unknown code as a
-  failure of the operation it answers.
+  `BAD_FRAME` (binary inbound frames refused per `PROTOCOL.md` §2) and
+  `FORBIDDEN_SCOPE` (only for an API key that was created with `scopes`,
+  `PROTOCOL.md` §13.2) are additive in minor releases; clients already treat
+  an unknown code as a failure of the operation it answers.
 - Channel naming rules, including the `private-`, `presence-` and `_`
   prefixes.
 - The keys of `_wirefan-stats` event payloads.
@@ -43,6 +44,8 @@ release, with a published schedule for retiring `v1`.
   `/v1/auth/sign`, `/v1/publish` and `/v1/keys`.
 - Status codes and JSON field names of their responses. Minor releases may
   add response fields.
+- What the `scopes` of an API key allow (`PROTOCOL.md` §13.2). An upgrade
+  never gives an existing key more or less access.
 - `/metrics` and `/debug/pprof/*` stay on the admin listener.
 
 ### Command line and environment

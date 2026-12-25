@@ -496,6 +496,7 @@ of the whole registry.
 ```go
 type Store interface {
     CreateKey(ctx context.Context, name, secretHash string) (Key, error)
+    CreateScopedKey(ctx context.Context, name, secretHash string, scopes *auth.Scopes) (Key, error)
     LookupKey(ctx context.Context, id string) (Key, error)
     ListKeys(ctx context.Context) ([]Key, error)
     RevokeKey(ctx context.Context, id string) error
@@ -544,6 +545,37 @@ with it with 1008 `"key revoked"` (§3.3). The closes are asynchronous,
 so the 204 can arrive first. Before 1.0 sockets already open on a
 revoked key kept working until they disconnected.
 
+**Scopes.** A key has full access by default, and then whoever can read a
+channel can also publish to it. The id of a browser's key is public, so any
+visitor of a page could forge events for all the others. `POST /v1/keys`
+therefore takes optional `scopes` (PROTOCOL.md §13.2): `publish: false` for a
+key that may only listen, and `channel_prefixes` for one that may use only
+some channels. The choices behind them:
+
+- They belong to the key (`auth.Scopes`, stored in its row).
+  `UpgradeHandler` hands them to the connection, so a frame costs no store
+  lookup. They are fixed when the key is made, so no open socket can have
+  outdated ones.
+- Nothing is read as "no limit" by accident. An empty prefix list, a `null`,
+  a field the server does not know, scopes that limit nothing and anything
+  behind the JSON object are refused with 400, because each of them could be a
+  slip that would hand out full access. A stored row that does not parse is an
+  error (503), not a key without limits.
+- There is no `subscribe: false`. A publish on a WebSocket needs a
+  subscription first, so such a key could do nothing there. The field is
+  refused, so it can still be added.
+- What the scopes forbid is refused before any rate limit is charged. A page
+  that keeps trying to publish uses up nothing that others on its key need.
+- Every key can read `_wirefan-stats`, which holds only totals.
+
+Scopes limit a key and not a channel. Names are server-wide, so with the id of
+any other key that may publish, a visitor can still publish to what the page
+lets them read. That id has to stay out of browser code, and nobody may be able
+to guess it. So key ids come from `crypto/rand` (`newKeyID` in
+`internal/store/store.go`), and not from `ulid.Make`, which draws on `math/rand`
+seeded with the start time. It makes the socket and event ids that every client
+sees, and a few of those are enough to work out the ids made around them.
+
 **Publishing with the secret.** `POST /v1/publish` is for a backend that
 only sends. On a WebSocket it has to subscribe to a channel before it can
 publish there, to at most 64 of them at once, and it gets all of its own
@@ -552,7 +584,8 @@ ends in (`conn.Publish`), so subscribers get the same frame. Four choices
 are deliberate:
 
 - It needs no token for a `private-` or `presence-` channel. The secret
-  can have one signed for any channel, so a token would prove nothing new.
+  can have one signed for any channel its key may use, so a token would prove
+  nothing new.
 - It looks the channel up and never creates it. A channel that does not
   exist has nobody to send to, and creating it would let one key fill the
   registry with names until the next sweep. The answer is a 202 anyway.
@@ -616,7 +649,8 @@ and `channel` must pass the WS handler's name rules
 (`conn.ValidateChannelName`) and start with `private-` or
 `presence-`. Either failure is a 400. The endpoint no
 longer mints tokens that no subscribe could use (a socket id
-`/v1/connect` never issues, or a public or reserved channel).
+`/v1/connect` never issues, or a public or reserved channel). Last, the
+scopes of the key have to allow the channel (403, §5.1).
 
 ### 5.3 Why a separate signing secret (option b)
 
@@ -639,12 +673,12 @@ Option (b) wins for three reasons:
    `/v1/auth/sign`. A leaked one is worth as much to an attacker as
    the signing secret would be: the endpoint does not check that the
    `socket_id` belongs to a connection opened with the calling key,
-   so the attacker can open a socket with any unrevoked `key_id` (key
-   ids are public, §5.1) and sign tokens for it on any `private-` or
-   `presence-` channel, or publish there over HTTP. The difference is
-   that revoking the leaked key stops both at once (§5.1), and tokens
-   already signed expire within 5 min, while the signing secret changes
-   only on restart.
+   so the attacker can open a socket with any unrevoked `key_id` (those
+   that browsers use are public, §5.1) and sign tokens for it on any
+   `private-` or `presence-` channel the leaked key may use, or publish
+   there over HTTP. The difference is that revoking the leaked key stops
+   both at once (§5.1), and tokens already signed expire within 5 min,
+   while the signing secret changes only on restart.
 3. **No client confusion.** The browser never sees the signing
    secret. It lives only inside wirefan, generated at startup
    (`cmd/wirefan/main.go: run`); the operator's app server holds only
@@ -667,7 +701,8 @@ connection cap (`defaultIPCap = 200` in
 `internal/server/upgrade.go`, overridable via the `WIREFAN_IP_CAP`
 env var), key revocation (which also closes live sockets, §5.1), and
 the fact that `?key=<id>` is *not* a bearer token: the secret is not
-in the URL.
+in the URL. The id alone still lets anybody publish to public channels,
+unless the key may only listen (§5.1).
 
 The cap counts IPv4 clients per address and IPv6 clients per /64
 prefix (1.0); an IPv4-mapped IPv6 address counts as the IPv4 address
@@ -774,10 +809,11 @@ The upgrade contract:
   so a copied step with an unbumped version fails loudly instead of
   silently never running.
 
-The list currently contains only the baseline migration, because no
-post-v0.2.0 schema change has been needed yet. The runner's multi-step
-ordering, crash rollback, and resume behavior are covered by tests in
-`internal/store/migrate_test.go`.
+After the baseline, version 2 adds the `scopes` column (§5.1). Keys that
+are already in the table get NULL there, which means full access. The
+runner's multi-step ordering, crash rollback, and resume behavior are
+covered by tests in `internal/store/migrate_test.go`, and so is the upgrade
+from every earlier version.
 
 ### Backup and check
 
@@ -961,6 +997,7 @@ Every limit exists to bound a specific failure mode. Sources:
 | ------------------------------- | ------------- | -------------------------------------------------------- |
 | Max inbound message size, and size of a `/v1/publish` body | 64 KiB (`--max-frame-bytes`) | Per-conn memory; runaway publish payloads. |
 | Max channel name length         | 128 bytes     | Registry memory one conn can pin; the longest name an error frame echoes. |
+| Max channel prefixes per API key | 32           | What one subscribe or publish on the key is compared with. |
 | Max channels per connection     | 64 (`--max-channels-per-conn`) | Single-conn worst case for the registry. |
 | Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
 | Send chan size                  | 256 frames, or 56 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading, and than one conn may send at once, so every request gets its answer; the first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
@@ -1041,8 +1078,8 @@ Soft vs hard:
 
 - *Soft* (returns an error frame, conn stays open):
   `LIMIT_CHANNELS`, `LIMIT_SUBSCRIBERS`, `RATE_LIMITED`,
-  `RATE_LIMITED_CONN`, `RESERVED_CHANNEL`, `BAD_CHANNEL` (including a
-  name over 128 bytes).
+  `RATE_LIMITED_CONN`, `RESERVED_CHANNEL`, `FORBIDDEN_SCOPE`,
+  `BAD_CHANNEL` (including a name over 128 bytes).
 - *Hard* (closes the conn): message size (1009), slow consumer
   (1008, unless a drop policy is set, §9), key revoked (1008), failed
   ping/pong liveness check (no close frame; the client sees 1006), write

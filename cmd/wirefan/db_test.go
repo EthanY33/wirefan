@@ -116,7 +116,7 @@ func TestDBCommand(t *testing.T) {
 	if got := runDBCommand("backup", "--db-path", first, second); got != (cmdResult{}) {
 		t.Errorf("backup with --db-path: %+v, want exit 0 and no output", got)
 	}
-	want := cmdResult{stdout: second + ": ok\nschema version: 1\nnewest supported by this binary: 1\nkeys: 2\n"}
+	want := cmdResult{stdout: second + ": ok\nschema version: 2\nnewest supported by this binary: 2\nkeys: 2\n"}
 	if got := runDBCommand("check", second); got != want {
 		t.Errorf("check: %+v, want %+v", got, want)
 	}

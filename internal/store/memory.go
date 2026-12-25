@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/oklog/ulid/v2"
+	"github.com/EthanY33/wirefan/internal/auth"
 )
 
 type memoryStore struct {
@@ -15,10 +15,14 @@ type memoryStore struct {
 
 func NewMemory() Store { return &memoryStore{keys: map[string]Key{}} }
 
-func (m *memoryStore) CreateKey(_ context.Context, name, secretHash string) (Key, error) {
+func (m *memoryStore) CreateKey(ctx context.Context, name, secretHash string) (Key, error) {
+	return m.CreateScopedKey(ctx, name, secretHash, nil)
+}
+
+func (m *memoryStore) CreateScopedKey(_ context.Context, name, secretHash string, scopes *auth.Scopes) (Key, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k := Key{ID: ulid.Make().String(), Name: name, SecretHash: secretHash, CreatedAt: time.Now().UTC()}
+	k := Key{ID: newKeyID(), Name: name, SecretHash: secretHash, Scopes: scopes, CreatedAt: time.Now().UTC()}
 	m.keys[k.ID] = k
 	return k, nil
 }

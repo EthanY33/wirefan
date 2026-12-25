@@ -98,7 +98,9 @@ startup and holds only in memory. The app server never sees that secret.
 It holds an API key secret, which it uses to ask wirefan for a token after
 running its own access check. Before any of this, the operator creates the
 API key with `POST /v1/keys` (§13), gives the key `id` to the browser app
-and keeps the key `secret` in the app server's configuration.
+and keeps the key `secret` in the app server's configuration. These can also
+belong to two keys, because a token works on a connection opened with any key.
+The browser can then have a key that may only listen (§13.2).
 
 ```
  Browser                 App server                  wirefan
@@ -141,6 +143,7 @@ answers:
 | 400  | `bad request`                                   | The body does not decode as that JSON object. |
 | 400  | `bad request: socket_id is not a valid socket id` | `socket_id` is not a ULID (26 Crockford base32 characters), the only shape `/v1/connect` issues. |
 | 400  | `bad request: channel must be a valid private- or presence- channel name` | `channel` is empty, over 128 bytes, contains a C0 control character or DEL, or does not start with `private-` or `presence-`. Public channels and `_wirefan-stats` need no token, so none is minted for them. |
+| 403  | `this API key may not use this channel`         | The key is limited to other channels (§13.2). A key that may not publish can still sign, because a token only lets a connection subscribe. |
 | 200  | `{"token": "..."}`                              | Otherwise.                             |
 
 The server does not check that `socket_id` belongs to an open connection,
@@ -361,7 +364,8 @@ only holds tokens verified within roughly the last six minutes.
 Prefix matching is case-sensitive: `Private-x` is an ordinary public
 channel. Channel names are server-wide, not scoped to an API key: every
 connection that subscribes to a name joins the same channel, whichever
-key it connected with.
+key it connected with. The table is about a key with full access. An API key
+can also be limited to some channels, or to listening (§13.2).
 
 Channel names must be non-empty, at most 128 bytes, and may not contain
 C0 control characters (U+0000 to U+001F) or DEL (U+007F); violations
@@ -397,6 +401,7 @@ not recognize as a failure of the operation it answers (§14).
 | `RATE_LIMITED`      | subscribe, unsubscribe, publish | Per-API-key budget exceeded, or the part of it that one client address may use, if the server limits that. Publish, subscribe and unsubscribe all draw from both (see §9). |
 | `RATE_LIMITED_CONN` | subscribe, unsubscribe, publish | Per-connection budget exceeded: the publish budget for `publish`, the control budget for `subscribe` and `unsubscribe` (see §9). |
 | `RESERVED_CHANNEL`  | subscribe, publish        | Client publish targeted a `_`-prefixed channel, or subscribe targeted one other than `_wirefan-stats`. |
+| `FORBIDDEN_SCOPE`   | subscribe, publish        | The API key may not publish, or may not use this channel (§13.2). Only a key that was created with `scopes` gets this, and it can still subscribe to `_wirefan-stats`. |
 | `LIMIT_CHANNELS`    | subscribe                 | Conn already has as many active subscriptions as the server allows (default 64, `--max-channels-per-conn`). |
 | `LIMIT_SUBSCRIBERS` | subscribe                 | Channel already has as many subscribers as the server allows (default 10 000, `--max-subscribers-per-channel`). |
 | `SUBSCRIBE_FAILED`  | subscribe                 | Subscribe lost the race with the registry sweeper on all three of its attempts; safe for the client to retry (with a fresh token on `private-`/`presence-` channels, see §4). |
@@ -404,13 +409,13 @@ not recognize as a failure of the operation it answers (§14).
 The server checks each frame in a fixed order and reports only the first
 failure:
 
-* `subscribe`: `BAD_CHANNEL`, `RESERVED_CHANNEL`, `RATE_LIMITED_CONN`,
-  `RATE_LIMITED`; then, if the connection already holds the channel, a
-  `subscribed` ack; otherwise `AUTH_FAILED` / `AUTH_REPLAYED`,
+* `subscribe`: `BAD_CHANNEL`, `RESERVED_CHANNEL`, `FORBIDDEN_SCOPE`,
+  `RATE_LIMITED_CONN`, `RATE_LIMITED`; then, if the connection already holds
+  the channel, a `subscribed` ack; otherwise `AUTH_FAILED` / `AUTH_REPLAYED`,
   `LIMIT_CHANNELS`, then `LIMIT_SUBSCRIBERS` / `SUBSCRIBE_FAILED`.
 * `unsubscribe`: `BAD_CHANNEL`, `RATE_LIMITED_CONN`, `RATE_LIMITED`.
-* `publish`: `BAD_CHANNEL`, `RESERVED_CHANNEL`, `NOT_SUBSCRIBED`,
-  `RATE_LIMITED_CONN`, `RATE_LIMITED`.
+* `publish`: `BAD_CHANNEL`, `RESERVED_CHANNEL`, `FORBIDDEN_SCOPE`,
+  `NOT_SUBSCRIBED`, `RATE_LIMITED_CONN`, `RATE_LIMITED`.
 
 ## 8. WebSocket close codes
 
@@ -452,6 +457,7 @@ way. The server never sends 1003 (`UnsupportedData`).
 | -------------------------------- | -------------- | ------------------------------------------------ |
 | Max inbound message size, and size of a `/v1/publish` body | 64 KiB | `--max-frame-bytes`            |
 | Max channel name length          | 128 bytes      | fixed (`maxChannelNameLen` in `internal/conn/handler.go`) |
+| Max channel prefixes of an API key (§13.2) | 32   | fixed (`maxScopePrefixes` in `internal/server/rest.go`) |
 | Max channels per connection      | 64             | `--max-channels-per-conn`                        |
 | Max subscribers per channel      | 10 000         | `--max-subscribers-per-channel`                  |
 | Rate per API key (publish, subscribe and unsubscribe combined), sustained / burst | 100 / sec, 200 | `--key-rate`, `--key-burst` |
@@ -474,8 +480,8 @@ connection's own bucket for its kind (publish, or control for subscribe
 and unsubscribe), then to the per-API-key bucket, which is shared by
 every connection opened with the same key. A request refused by a
 per-connection bucket spends no per-key budget. A frame refused by an
-earlier check in §7 (for example `BAD_CHANNEL`, `RESERVED_CHANNEL` or
-`NOT_SUBSCRIBED`) is not charged at all.
+earlier check in §7 (for example `BAD_CHANNEL`, `RESERVED_CHANNEL`,
+`FORBIDDEN_SCOPE` or `NOT_SUBSCRIBED`) is not charged at all.
 
 A `POST /v1/publish` (§13.1) belongs to no connection and is charged only
 to the per-API-key bucket, the same one the key's connections use. It is
@@ -630,8 +636,8 @@ Admin listener:
 
 | Method | Path                  | Auth                          | Purpose                                |
 | ------ | --------------------- | ----------------------------- | -------------------------------------- |
-| POST   | `/v1/keys`            | `Bearer <admin_token>`        | Create API key. Body: `{"name": "..."}` (non-empty; unknown fields are refused with 400). Returns 201 `{id, name, secret}` (secret shown once). |
-| GET    | `/v1/keys`            | `Bearer <admin_token>`        | List keys: `id`, `name`, `created_at`, and `revoked_at` once revoked. No secrets. |
+| POST   | `/v1/keys`            | `Bearer <admin_token>`        | Create API key. Body: `{"name": "..."}` (non-empty), with an optional `scopes` that limits what the key may do (§13.2). Unknown fields are refused with 400. Returns 201 `{id, name, secret}` (secret shown once). |
+| GET    | `/v1/keys`            | `Bearer <admin_token>`        | List keys: `id`, `name`, `created_at`, `scopes` for a key that has some, and `revoked_at` once revoked. No secrets. |
 | DELETE | `/v1/keys/{id}`       | `Bearer <admin_token>`        | Revoke a key: 204, or 404 for an unknown id. See below. |
 | GET    | `/metrics`            | none (loopback-bound)         | Prometheus exposition.                 |
 | ANY    | `/debug/pprof/*`      | none (loopback-bound)         | Standard `net/http/pprof` endpoints.   |
@@ -670,7 +676,7 @@ The credentials are written as for `/v1/auth/sign` (§4). `channel` and
 channel gets the same `event` frame (§5.8) as if the publish had come in
 over a WebSocket. The app server does not have to be subscribed. It needs no
 token for a `private-` or `presence-` channel, because with the secret it
-could have one signed for any channel.
+could have one signed for any channel the key may use.
 
 The server makes these checks in order and answers the first one that fails:
 
@@ -681,6 +687,7 @@ The server makes these checks in order and answers the first one that fails:
 | 503  | `key store unavailable`               | The key store could not be read, so the credentials were not checked. Retry with backoff. |
 | 413  | `body exceeds <n> bytes`              | The body is longer than a WebSocket message may be (default 65536 bytes, `--max-frame-bytes`, §9). |
 | 400  | `bad request: ` and the reason        | The body is not valid UTF-8 or is not one JSON object, it has a field other than `channel` and `data`, or `channel` is not a valid name (§6) or starts with `_`. |
+| 403  | `this API key may not publish` or `this API key may not use this channel` | The scopes of the key do not allow it (§13.2). |
 | 429  | `too many publishes for this API key` | The budget of the API key is used up (§9). `Retry-After` is `1`. |
 | 202  | `{"id": "..."}`                       | Otherwise. `id` is the `id` of the event. |
 
@@ -694,6 +701,48 @@ A body field that the server does not know is an error here, unlike in a
 frame (§14), so that nobody relies on an option that this version does not
 have. The replies carry no CORS headers, because the secret must never be in
 a browser.
+
+### 13.2 Key scopes
+
+A key may do everything unless `POST /v1/keys` gets `scopes` for it:
+
+```
+POST /v1/keys
+Authorization: Bearer <admin_token>
+
+{ "name": "news page", "scopes": { "publish": false, "channel_prefixes": ["public-news-"] } }
+```
+
+| Field              | Type             | Meaning                                |
+| ------------------ | ---------------- | -------------------------------------- |
+| `publish`          | boolean          | `false`: the key may not publish. Missing or `true`: it may. |
+| `channel_prefixes` | array of strings | The key may use only the channels whose name starts with one of these. Missing: any channel. |
+
+What the scopes do not allow gets `FORBIDDEN_SCOPE` on a WebSocket (§7) and
+403 from `/v1/auth/sign` (§4) and `/v1/publish` (§13.1).
+
+* A key with `publish` set to `false` can subscribe and sign tokens. It
+  cannot publish, neither on a WebSocket nor with `/v1/publish`.
+* `channel_prefixes` applies to subscribing, publishing and signing. Prefixes
+  are compared like those in §6, so upper and lower case differ. An
+  `unsubscribe` is not checked, and every key can subscribe to
+  `_wirefan-stats`.
+* A `private-` or `presence-` channel still needs a token.
+
+Scopes are fixed when the key is made. The server answers 400, says why and
+makes no key if
+
+* the scopes limit nothing (`{}`, or only `"publish": true`),
+* `channel_prefixes` is empty, has more than 32 entries, or has one that is
+  empty, starts with `_` or could not start a valid channel name (§6),
+* there is a field other than these two, a `null` or a value of another type,
+* something follows the JSON object in the body. With a brace in the wrong
+  place that can be the `scopes`.
+
+Scopes limit a key and not a channel. Channel names are server-wide (§6), so
+whoever knows the id of another key, one that may publish, can publish with it
+to every channel they can subscribe to. [`DEPLOY.md`](DEPLOY.md) section 6
+shows which keys a web page and its app server should have.
 
 ## 14. Versioning
 

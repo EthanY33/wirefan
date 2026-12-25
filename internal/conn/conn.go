@@ -114,6 +114,7 @@ type Conn struct {
 	closeTimeout  time.Duration
 	socketID      string
 	apiKeyID      string
+	scopes        *auth.Scopes // what the API key may do, nil for everything
 	send          *sendQueue
 	sendMu        sync.Mutex // serializes Send calls; required for PolicyDropOldest correctness (see Send)
 	registry      registry.Registry
@@ -288,15 +289,18 @@ func WithNetConn(ctx context.Context, nc net.Conn) context.Context {
 }
 
 // Deps bundles the long-lived dependencies a Conn needs. All fields except
-// ReplayCache, KeyIPLimit, IPKey and Limits are required. ReplayCache may be nil
-// to disable subscribe-token replay protection (used by tests; production
-// callers pass a process-wide cache so a leaked subscribe token cannot be reused
-// within its 5-minute window). KeyIPLimit limits how much of an API key's budget
+// Scopes, ReplayCache, KeyIPLimit, IPKey and Limits are required. Scopes are
+// those of the API key; nil gives it full access, so leaving them out is not
+// safe for a key that has some. ReplayCache may be nil to disable
+// subscribe-token replay protection (used by tests; production callers pass a
+// process-wide cache so a leaked subscribe token cannot be reused within its
+// 5-minute window). KeyIPLimit limits how much of an API key's budget
 // (RateLimit) one client address may use; nil means no such limit. IPKey is
 // this conn's client address in the form the per-IP connection cap counts by,
 // and only KeyIPLimit uses it. RateLimit has to have the KeyRate and KeyBurst of
 // Limits, because the send queue is sized by that burst.
 type Deps struct {
+	Scopes        *auth.Scopes
 	Registry      registry.Registry
 	SigningSecret string
 	ReplayCache   *auth.ReplayCache
@@ -319,6 +323,7 @@ func Run(ctx context.Context, ws *websocket.Conn, socketID, apiKeyID string, d D
 		closeTimeout:  closeHandshakeTimeout,
 		socketID:      socketID,
 		apiKeyID:      apiKeyID,
+		scopes:        d.Scopes,
 		send:          newSendQueueSize(limits.sendQueueSlots()),
 		registry:      d.Registry,
 		signingSecret: d.SigningSecret,

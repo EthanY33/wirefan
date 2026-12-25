@@ -7,7 +7,7 @@
 /**
  * @param {object} options
  * @param {string} options.url wirefan's address, such as "https://relay.example.com"
- * @param {string} options.keyId the `id` of the API key, which the browser connects with too
+ * @param {string} options.keyId the `id` of an API key; the browser can connect with another one
  * @param {string} options.keySecret the `secret` that came with it
  * @param {(request: Request, channel: string) => boolean | Promise<boolean>} options.canJoin
  *   May the user who sent this request read this channel and publish on it?

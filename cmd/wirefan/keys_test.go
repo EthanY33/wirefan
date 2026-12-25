@@ -107,6 +107,11 @@ func TestKeysCommand(t *testing.T) {
 		t.Fatalf("create: %+v, want exit 0, an id and a secret, and a warning on stderr", got)
 	}
 	id, secret := first[1], first[2]
+	// The list is sorted by id, and ids made in the same millisecond are in no
+	// order.
+	for now := time.Now().UnixMilli(); time.Now().UnixMilli() == now; {
+		time.Sleep(time.Millisecond)
+	}
 	got = runKeysCommand("create", "--admin-addr", admin, "--name", "second", "--json")
 	var second struct{ ID, Name, Secret string }
 	if err := json.Unmarshal([]byte(got.stdout), &second); err != nil || got.exit != 0 || second.ID == "" || second.Name != "second" || second.Secret == "" {

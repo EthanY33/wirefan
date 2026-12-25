@@ -153,7 +153,7 @@ numbers do not).
    `WIREFAN_IP_CAP`; IPv6 clients count per /64, see `ipCapKey`; 429),
    upgrades via `coder/websocket` (which enforces `--allowed-origins`),
    mints a ULID `socket_id`, and hands off to `conn.Run`, along with the
-   client address the cap counted by.
+   scopes of the key and the client address the cap counted by.
 6. `internal/conn/conn.go: Run`: builds the `Conn` with its per-conn rate
    limiters and a send queue sized by its `Limits`, and registers it with
    the Hub (`Hub.Add` refuses a conn whose key `Hub.CloseKey` already
@@ -175,10 +175,10 @@ numbers do not).
    channel of a subscribe, unsubscribe or publish with
    `ValidateChannelName`, and dispatches on `type`:
    - `subscribe` → `handleSubscribe`. Rejects reserved `_*` channels
-     except the read-only `_wirefan-stats` carve-out, and charges the
-     per-conn control bucket, then the shared ones (`allowControl`,
-     `allowKey`): the client address's on that key, if that limit is on,
-     and the key's.
+     except the read-only `_wirefan-stats` carve-out, and channels that the
+     scopes of the key leave out. Charges the per-conn control bucket, then
+     the shared ones (`allowControl`, `allowKey`): the client address's on
+     that key, if that limit is on, and the key's.
      A channel the conn already holds is acked without a token.
      `private-*` and `presence-*` channels (`ChannelRequiresAuth`) need a
      socket-bound HMAC token, verified by `auth.VerifyTokenAgainst`
@@ -187,11 +187,12 @@ numbers do not).
      `registry.GetOrCreate` then `hub.Subscribe`, which applies the cap on
      subscribers per channel, retrying if the sweep deleted the channel in
      between.
-   - `publish` → `handlePublish`. Rejects reserved `_*` channels,
-     requires prior subscription, charges the per-conn publish bucket,
-     then the shared ones (`allowKey`), and ends in `Publish`, which counts
-     the event, encodes it with `marshalFrame` (ULID `id`, no HTML
-     escaping) and calls `Fanout.Broadcast`.
+   - `publish` → `handlePublish`. Rejects reserved `_*` channels and what
+     the scopes of the key do not allow, requires prior subscription,
+     charges the per-conn publish bucket, then the shared ones (`allowKey`),
+     and ends in `Publish`, which counts the event, encodes it with
+     `marshalFrame` (ULID `id`, no HTML escaping) and calls
+     `Fanout.Broadcast`.
    - `unsubscribe` → `handleUnsubscribe`. Charges the same buckets as
      subscribe, drops the subscription and acks.
 
@@ -201,9 +202,9 @@ numbers do not).
 
    An app server can also publish without a connection.
    `internal/server/rest.go: publish` (`POST /v1/publish`) checks the key's
-   secret (`authKey`, as `sign` does) and the body, charges only the key's
-   bucket, finds the channel with `registry.Lookup` and ends in the same
-   `conn.Publish`.
+   secret (`authKey`, as `sign` does), the body and the key's scopes, charges
+   only the key's bucket, finds the channel with `registry.Lookup` and ends in
+   the same `conn.Publish`.
 
 **Fanout.**
 
@@ -273,6 +274,11 @@ only counters end in `_total`.
 - `conn.Publish` is what a publish on a WebSocket and `POST /v1/publish`
   have in common, so that subscribers get the same frame from both. Its
   channel is nil if the registry has none with that name.
+- `auth.Scopes` is what an API key may do. It comes from the store with the
+  key, and `UpgradeHandler` passes it on in `conn.Deps`. Nil means full access,
+  so a step on the way that loses it opens the key up. Four handlers check it:
+  `handleSubscribe` and `handlePublish` in `internal/conn/handler.go`, `sign`
+  and `publish` in `internal/server/rest.go`.
 - `conn.WithNetConn` is the `http.Server.ConnContext` hook `server.New`
   installs.
 - `hub.Hub`: `Add` returns `(websocket.CloseError, bool)`, false plus the
@@ -320,6 +326,7 @@ only counters end in `_total`.
 | Modify what a key revoke does       | `internal/server/rest.go: revoke` + `internal/hub/hub.go: CloseKey` |
 | Add a reason for the server to close a conn | `internal/conn/conn.go: closeCauses`, `internal/metrics/prom.go: realRegister`; the reasons are listed in `docs/PROTOCOL.md` §8 and `docs/DEPLOY.md` §9 |
 | Sign HMAC channel tokens            | `internal/auth/token.go` (MAC layout in `macPayload`)  |
+| Limit something else per API key    | `internal/auth/scopes.go: Scopes`, `ParseScopes`; `parseScopes` in `internal/server/rest.go` checks those of a new key; the four handlers under "Cross-package seams"; `docs/PROTOCOL.md` §13.2 |
 | Change `POST /v1/publish`           | `internal/server/rest.go: publish`, `parsePublish`; what it shares with a publish on a WebSocket is `internal/conn/handler.go: Publish` |
 | Edit the demo client UI             | `web/index.html`, `web/client.js`, `web/diagram.js` (live fanout diagram), `web/styles.css`; a new file also goes on the `//go:embed` line in `web/embed.go` |
 | Change the JS client                | `clients/js/src/index.ts`, then `npm run vendor:web` to regenerate `web/wirefan-client.js` (CI fails if it is stale) |
@@ -351,6 +358,9 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   a key that is stopped while the body arrives (for `/v1/auth/sign` as well),
   the rate limit it shares with connections, channels that come and go, and a
   burst that a reading subscriber survives.
+- `internal/server/scopes_test.go`: keys that may only listen or use only some
+  channels, from the admin API to a WebSocket and to the requests of an app
+  server, and the scopes that are refused.
 - `internal/server/audit_test.go`: the log lines for admin events, and that
   they hold no secret or token.
 - `internal/server/upgrade_test.go`: key check, trusted proxies and
@@ -363,11 +373,12 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
   timeouts on the listeners New builds, and WebSockets outliving them.
 - `internal/server/store_error_test.go`: a key store read failure answers
   503, not 401, on /v1/connect and /v1/auth/sign.
-- `internal/conn/handler_test.go`: protocol message dispatch, tokens,
-  limits, slow readers under each policy, error-frame `op`/`channel`,
+- `internal/conn/handler_test.go`: protocol message dispatch, tokens, key
+  scopes, limits, slow readers under each policy, error-frame `op`/`channel`,
   payloads not inflated by escaping.
 - `internal/conn/handler_fuzz_test.go`: `FuzzHandle`, arbitrary client
-  messages into `handle` and the rules for every frame that comes out.
+  messages into `handle`, on a key with full access and on one that may only
+  listen, and the rules for every frame that comes out.
 - `internal/conn/limits_test.go`: a client running into each limit an
   operator can set, and the send queue holding the largest burst they allow.
 - `internal/conn/metrics_test.go`: each refusal by a rate limit counted
@@ -389,14 +400,16 @@ Tests live next to the code they cover (`*_test.go`). Highlights:
 - `internal/registry/*_test.go`: both registry impls share one suite
   (`runRegistryTests`); `sweep_test.go` covers the sweep.
 - `internal/store/*_test.go`: memory and SQLite share one suite
-  (`runStoreTests`); `migrate_test.go` covers the migration runner and
-  refusing a newer or foreign database; `maintenance_test.go` covers
-  backups of a live and a closed database, and what check refuses.
+  (`runStoreTests`); `migrate_test.go` covers the migration runner, upgrades
+  from every earlier schema, and refusing a newer or foreign database;
+  `maintenance_test.go` covers backups of a live and a closed database, and
+  what check refuses.
 - `internal/metrics/prom_test.go`: exposition names and help text, stats
   snapshot.
 - `internal/ratelimit/limiter_test.go`: bucket math + GC eviction.
-- `internal/auth/{keys,token}_test.go`: secret hashing, HMAC tokens,
-  field-shift forgery, non-canonical jti.
+- `internal/auth/{keys,scopes,token}_test.go`: secret hashing, what scopes
+  allow and which ones are refused, HMAC tokens, field-shift forgery,
+  non-canonical jti.
 - `internal/auth/token_fuzz_test.go`: tokens with one byte changed, one
   token used 64 times at once, `FuzzVerifyToken`.
 - `cmd/wirefan/main_test.go`: flag parsing, `--version`, log level and

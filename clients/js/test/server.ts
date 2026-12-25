@@ -147,8 +147,9 @@ export class TestServer {
     rmSync(this.#stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 
-  async createKey(name: string): Promise<{ id: string; secret: string }> {
-    const res = await this.#admin("POST", "/v1/keys", { name });
+  /** `scopes` limits what the key may do. Without it the key has full access. */
+  async createKey(name: string, scopes?: object): Promise<{ id: string; secret: string }> {
+    const res = await this.#admin("POST", "/v1/keys", { name, scopes });
     return (await res.json()) as { id: string; secret: string };
   }
 
