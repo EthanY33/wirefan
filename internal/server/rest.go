@@ -1,17 +1,26 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EthanY33/wirefan/internal/auth"
 	"github.com/EthanY33/wirefan/internal/conn"
+	"github.com/EthanY33/wirefan/internal/fanout"
 	"github.com/EthanY33/wirefan/internal/hub"
+	"github.com/EthanY33/wirefan/internal/metrics"
+	"github.com/EthanY33/wirefan/internal/ratelimit"
+	"github.com/EthanY33/wirefan/internal/registry"
 	"github.com/EthanY33/wirefan/internal/store"
 	"github.com/coder/websocket"
 	"github.com/oklog/ulid/v2"
@@ -23,17 +32,30 @@ import (
 // an attacker could induce by spamming /v1/keys with multi-MB bodies.
 const maxAdminBodyBytes = 1 << 16
 
-type RestHandler struct {
-	store         store.Store
-	adminToken    string
-	signingSecret string
-	hub           *hub.Hub
+// RestDeps bundles dependencies for the REST endpoints. Registry, Fanout,
+// RateLimit, Limits and Draining are for /v1/publish; the fields mirror
+// server.Deps, apart from Draining.
+type RestDeps struct {
+	Store         store.Store
+	AdminToken    string
+	SigningSecret string
+	Hub           *hub.Hub // tracks live WebSocket conns; revoking a key closes the conns opened with it
+	Registry      registry.Registry
+	Fanout        fanout.Fanout
+	RateLimit     *ratelimit.Limiter
+	Limits        conn.Limits // optional, as in server.Deps
+	// Draining reports whether shutdown has started; nil means never. While
+	// it is true, publishes get a 503 before any other check.
+	Draining func() bool
 }
 
-// NewRestHandler wires the REST endpoints. h is the Hub tracking live
-// WebSocket conns; revoking a key closes the conns opened with it.
-func NewRestHandler(s store.Store, adminToken, signingSecret string, h *hub.Hub) *RestHandler {
-	return &RestHandler{store: s, adminToken: adminToken, signingSecret: signingSecret, hub: h}
+type RestHandler struct {
+	deps RestDeps
+}
+
+// NewRestHandler wires the REST endpoints.
+func NewRestHandler(deps RestDeps) *RestHandler {
+	return &RestHandler{deps: deps}
 }
 
 // keyView is the public projection of store.Key returned by GET /v1/keys.
@@ -60,10 +82,11 @@ func (h *RestHandler) Register(mux *http.ServeMux) {
 	h.RegisterAdmin(mux)
 }
 
-// RegisterPublic mounts endpoints reachable on the public listener. Today
-// only /v1/auth/sign — it does its own credential check internally.
+// RegisterPublic mounts endpoints reachable on the public listener. Each one
+// checks the caller's API key itself (authKey).
 func (h *RestHandler) RegisterPublic(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/sign", h.sign)
+	mux.HandleFunc("POST /v1/publish", h.publish)
 }
 
 // RegisterAdmin mounts admin-only endpoints. The handlers gate themselves
@@ -85,7 +108,7 @@ func (h *RestHandler) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		got := []byte(ah[len(p):])
-		want := []byte(h.adminToken)
+		want := []byte(h.deps.AdminToken)
 		if len(got) != len(want) || subtle.ConstantTimeCompare(got, want) != 1 {
 			refuseAdmin(w, r)
 			return
@@ -142,7 +165,7 @@ func (h *RestHandler) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	k, err := h.store.CreateKey(r.Context(), body.Name, auth.HashSecret(secret))
+	k, err := h.deps.Store.CreateKey(r.Context(), body.Name, auth.HashSecret(secret))
 	if err != nil {
 		slog.Error("rest: create key", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -153,7 +176,7 @@ func (h *RestHandler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *RestHandler) list(w http.ResponseWriter, r *http.Request) {
-	keys, err := h.store.ListKeys(r.Context())
+	keys, err := h.deps.Store.ListKeys(r.Context())
 	if err != nil {
 		slog.Error("rest: list keys", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -168,7 +191,7 @@ func (h *RestHandler) list(w http.ResponseWriter, r *http.Request) {
 
 func (h *RestHandler) revoke(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	err := h.store.RevokeKey(r.Context(), id)
+	err := h.deps.Store.RevokeKey(r.Context(), id)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -178,23 +201,25 @@ func (h *RestHandler) revoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	// The store change stops new upgrades and sign requests; sockets already
-	// open with the key would otherwise keep working until they disconnect.
-	n := h.hub.CloseKey(id, websocket.StatusPolicyViolation, "key revoked")
+	// The store change stops new upgrades, sign requests and publishes over
+	// HTTP; sockets already open with the key would otherwise keep working until
+	// they disconnect.
+	n := h.deps.Hub.CloseKey(id, websocket.StatusPolicyViolation, "key revoked")
 	audit(r, slog.LevelInfo, "key.revoke", "key_id", id, "connections_closed", n)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
+// authKey returns the API key whose id and secret r carries in its Authorization
+// header. If it returns false, it has answered r.
+func (h *RestHandler) authKey(w http.ResponseWriter, r *http.Request) (store.Key, bool) {
 	ah := r.Header.Get("Authorization")
 	creds := strings.TrimPrefix(ah, "Bearer ")
 	parts := strings.SplitN(creds, ":", 2)
 	if len(parts) != 2 {
 		http.Error(w, "bad credentials", http.StatusUnauthorized)
-		return
+		return store.Key{}, false
 	}
-	k, err := h.store.LookupKey(r.Context(), parts[0])
+	k, err := h.deps.Store.LookupKey(r.Context(), parts[0])
 	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
 		// A store that could not answer is not a verdict on the credentials;
 		// see the same branch in UpgradeHandler.ServeHTTP.
@@ -202,10 +227,32 @@ func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
 			slog.Error("rest: lookup key", "err", err)
 		}
 		http.Error(w, "key store unavailable", http.StatusServiceUnavailable)
-		return
+		return store.Key{}, false
 	}
 	if err != nil || k.RevokedAt != nil || !auth.VerifySecret(parts[1], k.SecretHash) {
 		http.Error(w, "bad credentials", http.StatusUnauthorized)
+		return store.Key{}, false
+	}
+	return k, true
+}
+
+// recheckKey checks the key of r again once its body is in. authKey comes before
+// the body, so that only somebody who has a key can make the server read one. But
+// whoever sends the request decides when its body arrives, and a key that was
+// stopped by then must not be good for it any more. If it returns false, it has
+// answered r.
+//
+// net/http ends the context of r when the sender hangs up, and the lookup goes on
+// without it: an app server that does not wait for the answer still gets its event
+// out.
+func (h *RestHandler) recheckKey(w http.ResponseWriter, r *http.Request) bool {
+	_, ok := h.authKey(w, r.WithContext(context.WithoutCancel(r.Context())))
+	return ok
+}
+
+func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
+	if _, ok := h.authKey(w, r); !ok {
 		return
 	}
 	var body struct {
@@ -214,6 +261,9 @@ func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if !h.recheckKey(w, r) {
 		return
 	}
 	// Only mint tokens that a real subscribe could use. socket_id must be a
@@ -229,11 +279,87 @@ func (h *RestHandler) sign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: channel must be a valid private- or presence- channel name", http.StatusBadRequest)
 		return
 	}
-	tok, err := auth.SignToken(h.signingSecret, body.SocketID, body.Channel, time.Now().Add(5*time.Minute))
+	tok, err := auth.SignToken(h.deps.SigningSecret, body.SocketID, body.Channel, time.Now().Add(5*time.Minute))
 	if err != nil {
 		slog.Error("rest: sign token", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": tok})
+}
+
+// publish sends one event for an app server that has no WebSocket open. The
+// secret of a key can sign a token for every channel, so a private- or presence-
+// channel asks for nothing more here. As on a socket, the rate limit comes last,
+// so a request that another check refuses costs the key nothing.
+func (h *RestHandler) publish(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Draining != nil && h.deps.Draining() {
+		http.Error(w, "draining", http.StatusServiceUnavailable)
+		return
+	}
+	k, ok := h.authKey(w, r)
+	if !ok {
+		return
+	}
+	// The body may be as long as a message on a socket.
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(h.deps.Limits.WithDefaults().MaxFrameBytes)))
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		http.Error(w, fmt.Sprintf("body exceeds %d bytes", tooBig.Limit), http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil {
+		http.Error(w, "bad request: body could not be read", http.StatusBadRequest)
+		return
+	}
+	if !h.recheckKey(w, r) {
+		return
+	}
+	channel, data, err := parsePublish(raw)
+	if err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !h.deps.RateLimit.Allow(k.ID) {
+		metrics.RateLimited.WithLabelValues("key", "publish").Inc()
+		// Every key gets at least one more request a second (--key-rate).
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many publishes for this API key", http.StatusTooManyRequests)
+		return
+	}
+	// Lookup, not GetOrCreate. A channel that does not exist has nobody to send
+	// to, and creating it would let one key fill the registry with names.
+	ch, _ := h.deps.Registry.Lookup(channel)
+	id := conn.Publish(r.Context(), h.deps.Fanout, ch, channel, data)
+	writeJSON(w, http.StatusAccepted, map[string]string{"id": id})
+}
+
+// parsePublish reads the body of a publish. The error says what is wrong with
+// it, for the caller to read.
+func parsePublish(raw []byte) (channel string, data json.RawMessage, err error) {
+	// encoding/json does not check this. (*conn.Conn).handle says what it would
+	// do to the browsers on the channel.
+	if !utf8.Valid(raw) {
+		return "", nil, errors.New("body is not valid UTF-8")
+	}
+	var body struct {
+		Channel string          `json:"channel"`
+		Data    json.RawMessage `json:"data"`
+	}
+	malformed := errors.New("body must be a JSON object with only channel and data")
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		return "", nil, malformed
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) { // something follows the object
+		return "", nil, malformed
+	}
+	if err := conn.ValidateChannelName(body.Channel); err != nil {
+		return "", nil, err
+	}
+	if conn.ChannelReserved(body.Channel) {
+		return "", nil, errors.New("channel name reserved for server use")
+	}
+	return body.Channel, body.Data, nil
 }

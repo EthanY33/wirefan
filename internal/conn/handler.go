@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/EthanY33/wirefan/internal/auth"
+	"github.com/EthanY33/wirefan/internal/fanout"
 	"github.com/EthanY33/wirefan/internal/hub"
 	"github.com/EthanY33/wirefan/internal/metrics"
 	"github.com/EthanY33/wirefan/internal/registry"
@@ -26,8 +27,8 @@ import (
 const maxChannelNameLen = 128
 
 // ValidateChannelName enforces the channel-name rules shared by the WS
-// protocol and POST /v1/auth/sign: non-empty, at most maxChannelNameLen
-// bytes, no control characters.
+// protocol, POST /v1/auth/sign and POST /v1/publish: non-empty, at most
+// maxChannelNameLen bytes, no control characters.
 func ValidateChannelName(name string) error {
 	if name == "" {
 		return errors.New("channel name is empty")
@@ -72,11 +73,12 @@ const reservedChannelPrefix = "_"
 // statsChannel is the one reserved channel clients may subscribe to,
 // read-only. The server's hub.PublishStatsLoop broadcasts metric snapshots
 // on it and the bundled demo page renders them as live stat tiles. Client
-// publish to it is still rejected (handlePublish checks channelReserved
-// before anything else), and every other "_"-prefixed name stays fully
-// reserved on both subscribe and publish. The snapshot payload contains
-// only aggregate counters (connections, channels, published, dropped), so
-// exposing it read-only leaks no per-tenant or per-channel data.
+// publish to it is still rejected (handlePublish checks ChannelReserved
+// before anything else, and POST /v1/publish checks it too), and every other
+// "_"-prefixed name stays fully reserved on both subscribe and publish. The
+// snapshot payload contains only aggregate counters (connections, channels,
+// published, dropped), so exposing it read-only leaks no per-tenant or
+// per-channel data.
 const statsChannel = "_wirefan-stats"
 
 // reservedSubscribeAllowed reports whether a client may subscribe to a reserved
@@ -90,7 +92,9 @@ func reservedSubscribeAllowed(name string) bool {
 // id), so a token for `private-alpha` cannot subscribe `private-bravo`.
 var authRequiredPrefixes = []string{"private-", "presence-"}
 
-func channelReserved(name string) bool {
+// ChannelReserved reports whether name is one the server keeps for itself.
+// Nobody may publish to such a channel, over a socket or with POST /v1/publish.
+func ChannelReserved(name string) bool {
 	return strings.HasPrefix(name, reservedChannelPrefix)
 }
 
@@ -147,7 +151,7 @@ func (c *Conn) handle(ctx context.Context, raw []byte) {
 const maxSubscribeRetries = 3
 
 func (c *Conn) handleSubscribe(msg incoming) {
-	if channelReserved(msg.Channel) && !reservedSubscribeAllowed(msg.Channel) {
+	if ChannelReserved(msg.Channel) && !reservedSubscribeAllowed(msg.Channel) {
 		c.sendOpError(msg, "RESERVED_CHANNEL", "channel name reserved for server use")
 		return
 	}
@@ -211,7 +215,7 @@ func (c *Conn) handleSubscribe(msg incoming) {
 }
 
 func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
-	if channelReserved(msg.Channel) {
+	if ChannelReserved(msg.Channel) {
 		c.sendOpError(msg, "RESERVED_CHANNEL", "channel name reserved for server use")
 		return
 	}
@@ -231,22 +235,37 @@ func (c *Conn) handlePublish(ctx context.Context, msg incoming) {
 	if !c.allowKey(msg, "too many publishes for this API key") {
 		return
 	}
+	Publish(ctx, c.fanout, ch, msg.Channel, msg.Data)
+}
+
+// Publish sends data to the subscribers of ch, the channel called name, and
+// returns the id of the event. handlePublish and POST /v1/publish both end
+// here, so a subscriber gets the same frame either way. The caller has made
+// every check: a valid name that is not reserved, data that is valid UTF-8, and
+// the rate limits. ch is nil when the registry has no such channel. There is
+// nobody to send to then, but the publish was accepted, so it still counts and
+// gets an id.
+func Publish(ctx context.Context, f fanout.Fanout, ch *registry.Channel, name string, data json.RawMessage) string {
 	id := ulid.Make().String()
+	metrics.Published.Inc()
+	if ch == nil {
+		return id
+	}
 	out := marshalFrame(map[string]any{
 		"type":    "event",
-		"channel": msg.Channel,
-		"data":    msg.Data,
+		"channel": name,
+		"data":    data,
 		"id":      id,
 	})
 	start := time.Now()
-	metrics.Published.Inc()
-	c.fanout.Broadcast(ctx, ch, out)
+	f.Broadcast(ctx, ch, out)
 	metrics.Latency.Observe(time.Since(start).Seconds())
 	// Yield so a subscriber's writePump gets a turn between frames. Without
 	// it readPump queues every frame already in its socket buffer for every
 	// subscriber before any writePump runs, and an admitted burst larger
 	// than sendQueueBytes closed conns that were reading normally.
 	runtime.Gosched()
+	return id
 }
 
 // allowControl charges a subscribe or unsubscribe to the per-conn control

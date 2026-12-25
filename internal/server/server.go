@@ -21,7 +21,7 @@ import (
 )
 
 // Config controls the network surface and origin policy. addr is the
-// public-facing listener (WS, /v1/auth/sign, health, static client).
+// public-facing listener (WS, /v1/auth/sign, /v1/publish, health, static client).
 // adminAddr is a separate listener for /metrics, /debug/pprof/*, and
 // /v1/keys — keep this on loopback or an internal VLAN. allowedOrigins
 // is the OriginPatterns slice handed to coder/websocket for the
@@ -70,10 +70,10 @@ type Server struct {
 }
 
 // requestReadTimeout bounds reading one whole request, headers and body, on
-// both listeners. Every request body wirefan accepts is a small JSON object
-// (/v1/auth/sign, /v1/keys), so 15 s is generous for a real client and still
-// reaps a peer that declares a body and never sends it. Tests shorten it on
-// the http.Server that New returns.
+// both listeners. Every request body wirefan accepts is one JSON object of at
+// most 64 KiB (/v1/auth/sign, /v1/keys) or --max-frame-bytes (/v1/publish), so
+// 15 s is generous for a real client and still reaps a peer that declares a body
+// and never sends it. Tests shorten it on the http.Server that New returns.
 const requestReadTimeout = 15 * time.Second
 
 // responseWriteTimeout bounds writing one response on the public listener.
@@ -100,10 +100,20 @@ func New(cfg Config, deps Deps) *Server {
 		listenerGrace: 5 * time.Second,
 	}
 
-	rest := NewRestHandler(deps.Store, deps.AdminToken, deps.SigningSecret, deps.Hub)
+	rest := NewRestHandler(RestDeps{
+		Store:         deps.Store,
+		AdminToken:    deps.AdminToken,
+		SigningSecret: deps.SigningSecret,
+		Hub:           deps.Hub,
+		Registry:      deps.Registry,
+		Fanout:        deps.Fanout,
+		RateLimit:     deps.RateLimit,
+		Limits:        deps.Limits,
+		Draining:      s.health.Draining,
+	})
 
 	// Public listener: health, readiness, /v1/connect (WS), /v1/auth/sign,
-	// static client.
+	// /v1/publish, static client.
 	s.mux.Handle("/v1/health", s.health)
 	s.mux.Handle("GET /v1/ready", NewReadyHandler(deps.Store, s.health.Draining))
 	rest.RegisterPublic(s.mux)
@@ -212,12 +222,13 @@ func (s *Server) Run(ctx context.Context) error {
 		_ = s.shutdownListener(s.adminSrv)
 	}
 	err := s.shutdownListener(s.srv)
-	// Stop fanout workers last. From SetDraining on, /v1/connect answers 503
-	// and Hub.Add refuses conns, but a conn Drain force-closed can still be
-	// inside a publish until its pumps exit, and ShardedPool's Broadcast is
-	// a silent no-op after Close while metrics still count the publish as
-	// delivered. Once the listener is down and Drain has returned no new
-	// broadcast can arrive, and Close waits for queued ones so the
+	// Stop fanout workers last. From SetDraining on, /v1/connect and
+	// /v1/publish answer 503 and Hub.Add refuses conns, but a conn Drain
+	// force-closed can still be inside a publish until its pumps exit, and so
+	// can a /v1/publish request that came in before, and ShardedPool's
+	// Broadcast is a silent no-op after Close while metrics still count the
+	// publish as delivered. Once the listener is down and Drain has returned no
+	// new broadcast can arrive, and Close waits for queued ones so the
 	// goroutine-leak invariant still holds.
 	if s.fan != nil {
 		_ = s.fan.Close()

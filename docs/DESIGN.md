@@ -51,7 +51,7 @@ flowchart LR
 
   subgraph wirefan
     Up[Upgrade handler<br/>/v1/connect]
-    REST[REST handler<br/>/v1/keys, /v1/auth/sign]
+    REST[REST handler<br/>/v1/keys, /v1/auth/sign, /v1/publish]
     Conn[Conn<br/>read+write pumps]
     Hub[Hub<br/>conn set + drain + revoke]
     Reg[Registry<br/>name -> *Channel]
@@ -63,7 +63,7 @@ flowchart LR
   end
 
   Browser-- WS -->Up
-  AppSrv-- POST /v1/auth/sign -->REST
+  AppSrv-- POST /v1/auth/sign, /v1/publish -->REST
   Admin-- POST, DELETE /v1/keys -->REST
   Up-->Conn
   Conn-->Hub
@@ -73,6 +73,9 @@ flowchart LR
   Fan-->Ch
   Ch-- send chan -->Conn
   REST-->St
+  REST-- Lookup -->Reg
+  REST-- publish -->Fan
+  REST-->RL
   REST-. CloseKey on revoke .->Hub
   Up-->St
   Conn-->RL
@@ -94,7 +97,7 @@ two boxes, and `internal/auth` has none of its own):
 | Store       | `internal/store`       | Interface + `memory` + `sqlite` (WAL, BUSY=5s, versioned schema).    |
 | RateLimit   | `internal/ratelimit`   | `golang.org/x/time/rate` token buckets + GC loop: one bucket per `key_id`, and one per `key_id` and client address when that limit is on (§10). |
 | Metrics     | `internal/metrics`     | Prometheus collectors and the `_wirefan-stats` snapshot.             |
-| Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/health`, `/v1/ready`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
+| Server      | `internal/server`      | HTTP wiring: public listener (`/v1/connect`, `/v1/auth/sign`, `/v1/publish`, `/v1/health`, `/v1/ready`, demo page) and admin listener (`/v1/keys`, `/metrics`, `/debug/pprof/*`). |
 
 Sources: `internal/{hub,conn,fanout,registry,auth,store,ratelimit,metrics,server}/`.
 The client SDK is outside the Go module's packages: TypeScript in
@@ -159,7 +162,10 @@ given subscriber before the next begins. Under `--fanout=sharded`
 the read goroutine only enqueues, but a channel always maps to the
 same worker queue, and one worker drains that queue in order (§4.1).
 Result: **per-subscriber FIFO for a single publisher on a single
-channel**. Across channels there is no guarantee: under the sharded
+channel**. An app server that publishes over HTTP counts as one
+publisher if it sends each request after the answer to the one before
+it; requests in flight together race like two publishers. Across
+channels there is no guarantee: under the sharded
 pool, one publisher's messages to two channels can go to different
 workers and reach a subscriber of both out of order. Under the default
 per-conn fanout, two publishers racing on one channel may be observed in
@@ -348,7 +354,9 @@ the whole window left `Shutdown` an expired context, `Run` returned
 (`TestRunShutdownIsBoundedAndNotFatal`).
 
 The fanout closes last because a conn that `Drain` force-closed can
-still be inside a publish until its pumps exit. Closing the
+still be inside a publish until its pumps exit, and a
+`POST /v1/publish` that came in just before the shutdown can still be
+running until the public listener is down. Closing the
 `ShardedPool` earlier would let that publish land in a pool whose
 `Broadcast` is a silent no-op after `Close`, while the publish is
 still counted.
@@ -411,13 +419,13 @@ type Fanout interface {
 
 | Impl              | Flag                | When it wins                                                       |
 | ----------------- | ------------------- | ------------------------------------------------------------------ |
-| `PerConn`         | `--fanout=per-conn` | Default. Inline call from publisher's read goroutine; zero extra hops. |
+| `PerConn`         | `--fanout=per-conn` | Default. Inline call on the goroutine that handles the publish; zero extra hops. |
 | `ShardedPool`     | `--fanout=sharded`  | Worker pool sized to `GOMAXPROCS`, FNV-shard by `channel.Name`; overlaps broadcasts across cores when many channels are hot. |
 
 `PerConn` is one line: `hub.Broadcast(c, msg)`. It runs on the
-publisher's goroutine and adds no hop or queue; the cost is that the
-publisher's read goroutine does the whole send loop. Its `Close` is a
-no-op.
+publisher's goroutine, which is the conn's read goroutine or that of a
+`POST /v1/publish`, and adds no hop or queue; the cost is that this
+goroutine does the whole send loop. Its `Close` is a no-op.
 
 `ShardedPool` decouples publish from broadcast: each broadcast becomes
 a `job` enqueued onto one of `workers` queues (capacity 1024 each;
@@ -460,14 +468,16 @@ type Registry interface {
 | `Sharded`  | `--registry=sharded`  | Mostly-write or churning channel sets: 16 fixed shards, RWMutex per shard. |
 
 `SyncMap` uses Go's `sync.Map`, which is optimised for read-mostly
-maps with stable keys. A publish never touches the registry: it takes
-the `*Channel` from the conn's own subscription map. A channel is
-created by its first subscribe, and after that the registry is read by
-later subscribes to the same name (`GetOrCreate`), by the sweeper's
-`Range` (§3.2, invariant 6), by the stats loop's `GetOrCreate` every
-5 s and by `Len` for the `wirefan_channels` gauge. The read-mostly fit
-therefore comes from subscribe traffic on a stable channel set, not
-from broadcasts.
+maps with stable keys. A publish on a WebSocket never touches the
+registry: it takes the `*Channel` from the conn's own subscription map.
+One over HTTP has no such map and asks the registry with `Lookup`
+(§5.1). A channel is created by its first subscribe, and after that the
+registry is read by later subscribes to the same name (`GetOrCreate`),
+by HTTP publishes, by the sweeper's `Range` (§3.2, invariant 6), by the
+stats loop's `GetOrCreate` every 5 s and by `Len` for the
+`wirefan_channels` gauge. The read-mostly fit therefore comes from
+subscribes and HTTP publishes on a stable channel set, not from
+publishes on a WebSocket.
 
 `Sharded` keeps a fixed array of `RWMutex+map[string]*Channel` shards
 (FNV32a hash, modulo 16). It is meant for workloads that churn the
@@ -519,8 +529,8 @@ the hash. `auth.VerifySecret` uses `crypto/subtle.ConstantTimeCompare`.
 
 REST endpoints take `Authorization: Bearer <admin_token>` for
 `/v1/keys` (served on the loopback admin listener), and
-`Authorization: Bearer <key_id>:<secret>` for `/v1/auth/sign` (the
-handler strips the `Bearer ` prefix if present, so a bare
+`Authorization: Bearer <key_id>:<secret>` for `/v1/auth/sign` and
+`/v1/publish` (both strip the `Bearer ` prefix if present, so a bare
 `<key_id>:<secret>` is also accepted). The admin token is never
 printed: it is read from `WIREFAN_ADMIN_TOKEN` if set, else persisted
 at `<state-dir>/admin.token` (mode 0600, reused across restarts; see
@@ -528,11 +538,34 @@ at `<state-dir>/admin.token` (mode 0600, reused across restarts; see
 `?key=<key_id>` only; the secret never crosses the browser.
 
 Revoking a key (`DELETE /v1/keys/{id}`: 204, or 404 for an unknown
-id) marks it revoked in the store, so new upgrades and sign requests
-with it get 401, and closes every live WebSocket opened with it with
-1008 `"key revoked"` (§3.3). The closes are asynchronous, so the 204
-can arrive first. Before 1.0 sockets already open on a revoked key
-kept working until they disconnected.
+id) marks it revoked in the store, so new upgrades, sign requests and
+HTTP publishes with it get 401, and closes every live WebSocket opened
+with it with 1008 `"key revoked"` (§3.3). The closes are asynchronous,
+so the 204 can arrive first. Before 1.0 sockets already open on a
+revoked key kept working until they disconnected.
+
+**Publishing with the secret.** `POST /v1/publish` is for a backend that
+only sends. On a WebSocket it has to subscribe to a channel before it can
+publish there, to at most 64 of them at once, and it gets all of its own
+events back. The request ends in the function that a publish on a WebSocket
+ends in (`conn.Publish`), so subscribers get the same frame. Four choices
+are deliberate:
+
+- It needs no token for a `private-` or `presence-` channel. The secret
+  can have one signed for any channel, so a token would prove nothing new.
+- It looks the channel up and never creates it. A channel that does not
+  exist has nobody to send to, and creating it would let one key fill the
+  registry with names until the next sweep. The answer is a 202 anyway.
+- It refuses a body with a field it does not know, where a frame may have
+  one (PROTOCOL.md §14). A caller that asks for something this version cannot
+  do, such as leaving one socket out, should find out before the event has
+  gone to everybody.
+- It checks the key before it reads the body and again after, and so does
+  `/v1/auth/sign`. With only the second check, a stranger could make the
+  server read a body. With only the first, whoever sends the request could
+  hold the body back, for up to 15 s, and still use a key that was stopped in
+  the meantime. The second lookup does not depend on the caller still being
+  there, so an app server that does not wait for the answer loses no event.
 
 ### 5.2 HMAC channel tokens
 
@@ -608,15 +641,15 @@ Option (b) wins for three reasons:
    `socket_id` belongs to a connection opened with the calling key,
    so the attacker can open a socket with any unrevoked `key_id` (key
    ids are public, §5.1) and sign tokens for it on any `private-` or
-   `presence-` channel. The difference is that revoking the leaked key
-   stops those sign requests at once (§5.1), and tokens already signed
-   expire within 5 min, while the signing secret changes only on
-   restart.
+   `presence-` channel, or publish there over HTTP. The difference is
+   that revoking the leaked key stops both at once (§5.1), and tokens
+   already signed expire within 5 min, while the signing secret changes
+   only on restart.
 3. **No client confusion.** The browser never sees the signing
    secret. It lives only inside wirefan, generated at startup
    (`cmd/wirefan/main.go: run`); the operator's app server holds only
-   its API key secret, which it uses to call `/v1/auth/sign`. Two
-   different audiences, two different secrets.
+   its API key secret, which it uses to call `/v1/auth/sign` and
+   `/v1/publish`. Two different audiences, two different secrets.
 
 The signing secret is in-memory only and printed nowhere; loss of the
 secret across restarts means tokens issued before the restart fail.
@@ -667,8 +700,9 @@ wirefan's only persistent state is API keys.
   WAL mode recent commits can still be in `wirefan.db-wal`, which a
   copy of the main file misses. The `mattn/go-sqlite3` driver is the
   only cgo dep; it's stable and well-known. The cgo cost is paid at
-  build time and on store calls (a key lookup per upgrade or sign
-  request, plus key administration), never on the publish path.
+  build time and on store calls (a key lookup per upgrade, two per sign
+  request or HTTP publish, plus key administration), never for a publish on a
+  WebSocket.
 - **Memory (`--store=memory`).** Used for tests, hermetic benchmark
   cells, and the "ephemeral demo" mode where keys vanish on restart.
 - **Postgres.** Considered, rejected for 1.x. Postgres would need a
@@ -925,13 +959,13 @@ Every limit exists to bound a specific failure mode. Sources:
 
 | Limit                           | Default       | Bounds                                                   |
 | ------------------------------- | ------------- | -------------------------------------------------------- |
-| Max inbound message size        | 64 KiB (`--max-frame-bytes`) | Per-conn memory; runaway publish payloads. |
+| Max inbound message size, and size of a `/v1/publish` body | 64 KiB (`--max-frame-bytes`) | Per-conn memory; runaway publish payloads. |
 | Max channel name length         | 128 bytes     | Registry memory one conn can pin; the longest name an error frame echoes. |
 | Max channels per connection     | 64 (`--max-channels-per-conn`) | Single-conn worst case for the registry. |
 | Max subscribers per channel     | 10 000 (`--max-subscribers-per-channel`) | Per-broadcast iteration cost; fans out into N send chans (up to N x 256 queued frames). |
 | Send chan size                  | 256 frames, or 56 more than the largest burst if that is more; 1 MiB once it holds 64 | Per-conn queue before backpressure trips. More frames than the per-key burst, so a burst the limiters admit does not trip it for a conn that is reading, and than one conn may send at once, so every request gets its answer; the first 64 frames are taken at any size up to about 4 MiB in total, which is 64 frames of 64 KiB. |
 | TCP send buffer of a conn       | 64 KiB under a drop policy (128 KiB on Linux), otherwise the kernel's choice | What a drop policy can no longer drop, and what a ping waits behind (§9). |
-| Rate per API key, sustained / burst | 100/s / 200 (`--key-rate`, `--key-burst`) | Shared by every conn on the key; publish, subscribe and unsubscribe all draw from it. |
+| Rate per API key, sustained / burst | 100/s / 200 (`--key-rate`, `--key-burst`) | Shared by every conn on the key and by `/v1/publish`; publish, subscribe and unsubscribe all draw from it. |
 | Rate per client address on one API key, sustained / burst | off (`WIREFAN_KEY_IP_RATE`, `WIREFAN_KEY_IP_BURST`) | What one visitor may take of a key that many people share; charged after the per-connection bucket and before the per-key one. IPv6 counted per /64. |
 | Publish rate per connection, sustained / burst | 50/s / 100 (`--conn-publish-rate`, `--conn-publish-burst`) | One socket's publishes, charged before the per-key bucket. |
 | Subscribe/unsubscribe rate per connection, sustained / burst | 20/s / 64, or the channel cap if that is more | One socket's control ops, charged before the per-key bucket. |
@@ -985,6 +1019,7 @@ address is the one the per-IP cap counts by, and `UpgradeHandler` passes
 it to `conn.Run` in `Deps.IPKey`. This bounds how many requests an
 address sends, not how large they are. It is off by default: that is how
 1.0 behaves, and people behind one shared address also share its bucket.
+`POST /v1/publish` skips it, because no visitor has the key's secret.
 
 **Two sizes follow from other flags instead of having their own.** The send
 chan has to hold more frames than the largest burst the per-key bucket
@@ -1038,7 +1073,7 @@ Three layers: Prometheus metrics, slog logs, and pprof.
   - `wirefan_channels` (gauge, read at scrape time from the live
     registry through a `GaugeFunc`; includes `_wirefan-stats`)
   - `wirefan_messages_published_total` (counter: publishes accepted
-    for fanout)
+    for fanout, over a WebSocket or HTTP)
   - `wirefan_messages_dropped_total{reason}` (counter: messages lost to
     a full send chan. The reason follows from the policy, §9:
     `slow_consumer`, `drop_oldest` or `drop_newest`)

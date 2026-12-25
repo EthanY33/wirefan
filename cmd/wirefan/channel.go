@@ -110,9 +110,9 @@ func publish(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 	}
 	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
 
-	// The server confirms no publish. But it sends the event to every
-	// subscriber, and this connection is one, so seeing it come back proves
-	// that the message went through.
+	// The server confirms no publish on a WebSocket. But it sends the event to
+	// every subscriber, and this connection is one, so seeing it come back
+	// proves that the message went through.
 	ctx, cancel := context.WithTimeoutCause(ctx, echoWait, fmt.Errorf("the message did not come back within %s", echoWait))
 	defer cancel()
 	if err := sendFrame(ctx, ws, map[string]any{"type": "publish", "channel": c.channel, "data": data}); err != nil {

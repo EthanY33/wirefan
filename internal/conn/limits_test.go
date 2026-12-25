@@ -353,30 +353,24 @@ func TestSendQueueFollowsLimits(t *testing.T) {
 		}
 	})
 
-	// The bound for large frames must not refuse anything the queue took before it
-	// existed. The largest event a 64 KiB message can make is one on a channel
-	// whose name is all line separators, which take 3 bytes when sent and 6 when
-	// relayed. writePump takes a frame from the channel first and off the byte
+	// The bound for large frames must not come into play at the default limits. The
+	// largest event they allow is one on a channel whose name is all line separators,
+	// which take 3 bytes when sent and 6 when relayed. It comes in over
+	// POST /v1/publish, whose body has more room for data than a publish frame of
+	// the same size. writePump takes a frame from the channel first and off the byte
 	// count after that, so for a moment the count includes a 65th frame.
 	t.Run("takes 64 of the largest default events", func(t *testing.T) {
 		name := strings.Repeat("\u2028", maxChannelNameLen/3)
-		head, tail := `{"type":"publish","channel":"`+name+`","data":"`, `"}`
-		message := head + strings.Repeat("x", defaultMaxFrameBytes-len(head)-len(tail)) + tail
-		c := &Conn{
-			send:      newSendQueue(),
-			fanout:    fanout.NewPerConn(),
-			rateLimit: budget(t, 1),
-			connRate:  rate.NewLimiter(0, 1),
-			policy:    PolicyDisconnect{},
-			subs:      map[string]*registry.Channel{name: registry.NewSyncMap().GetOrCreate(name)},
-		}
-		if err := hub.Subscribe(c.subs[name], c, 1); err != nil {
+		room := defaultMaxFrameBytes - len(`{"channel":"`+name+`","data":""}`)
+		c := &Conn{send: newSendQueue(), policy: PolicyDisconnect{}}
+		ch := registry.NewSyncMap().GetOrCreate(name)
+		if err := hub.Subscribe(ch, c, 1); err != nil {
 			t.Fatal(err)
 		}
-		c.handle(context.Background(), []byte(message))
+		Publish(context.Background(), fanout.NewPerConn(), ch, name, []byte(`"`+strings.Repeat("x", room)+`"`))
 		event := nextFrame(c)
-		if len(event) <= len(message) {
-			t.Fatalf("a message of %d bytes made a frame of %d bytes, want an event larger than that", len(message), len(event))
+		if want := defaultMaxFrameBytes + 175; len(event) != want {
+			t.Fatalf("a body of %d bytes made an event of %d bytes, want %d", defaultMaxFrameBytes, len(event), want)
 		}
 
 		q := newSendQueue()

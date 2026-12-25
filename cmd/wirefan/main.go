@@ -403,7 +403,7 @@ func ensureStateDir() (string, error) {
 // "Tuning limits", says what raising each one costs.
 func parseFlags(args []string) (appConfig, error) {
 	fs := flag.NewFlagSet("wirefan", flag.ContinueOnError)
-	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/health, /v1/ready, static client)")
+	addr := fs.String("listen", ":8080", "public listener address (WS, /v1/auth/sign, /v1/publish, /v1/health, /v1/ready, static client)")
 	adminAddr := fs.String("admin-addr", "127.0.0.1:6060", "admin listener address (/metrics, /debug/pprof/*, /v1/keys); empty disables")
 	origins := fs.String("allowed-origins", "", "comma-separated WebSocket Origin allowlist (e.g. https://example.com,https://staging.example.com); patterns that match every origin, such as '*', are rejected outside --dev")
 	dev := fs.Bool("dev", false, "developer mode: permits --allowed-origins=*")
@@ -421,13 +421,13 @@ func parseFlags(args []string) (appConfig, error) {
 		min, max int
 		usage    string
 	}{
-		{"key-rate", &limits.KeyRate, 1, 1_000_000, "publishes, subscribes and unsubscribes per second for one API key, all its connections together"},
+		{"key-rate", &limits.KeyRate, 1, 1_000_000, "publishes, subscribes and unsubscribes per second for one API key, all its connections and /v1/publish together"},
 		{"key-burst", &limits.KeyBurst, 1, 4096, "publishes, subscribes and unsubscribes one API key may send at once"},
 		{"conn-publish-rate", &limits.ConnPublishRate, 1, 1_000_000, "publishes per second for one connection"},
 		{"conn-publish-burst", &limits.ConnPublishBurst, 1, 4096, "how many publishes one connection may send at once"},
 		{"max-channels-per-conn", &limits.MaxChannelsPerConn, 1, 4096, "channels one connection may be subscribed to"},
 		{"max-subscribers-per-channel", &limits.MaxSubscribersPerChannel, 1, 1_000_000, "connections that may be subscribed to one channel"},
-		{"max-frame-bytes", &limits.MaxFrameBytes, 1024, 1 << 20, "size in bytes of the largest message a client may send"},
+		{"max-frame-bytes", &limits.MaxFrameBytes, 1024, 1 << 20, "size in bytes of the largest message a client may send, and of the largest /v1/publish body"},
 	}
 	for _, f := range limitFlags {
 		fs.IntVar(f.value, f.name, *f.value, fmt.Sprintf("%s, %d to %d", f.usage, f.min, f.max))
