@@ -314,7 +314,9 @@ exactly what that covers.
   endings by default, and both then ended with
   `env: 'bash\r': No such file or directory`. A checkout that you already have
   keeps them, so commit any changes of your own in `deploy/`, and then run
-  `git rm -r deploy` and `git checkout HEAD -- deploy` once.
+  `git rm -r deploy` and `git checkout HEAD -- deploy` once. Copy the folder in
+  Git Bash: the `scp` that comes with Windows drops the execute permission of
+  the scripts. See `docs/DEPLOY.md`, step 5.
 - The early-reopen command documented in `deploy/demo/egress-guard` now
   works: it creates a marker that makes the guard ignore the cap for the
   rest of the month, where before the guard stopped the services again at

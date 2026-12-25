@@ -230,6 +230,16 @@ repo in Option C; its copy is `~/wirefan/deploy`):
 scp -i ~/.ssh/wirefan_vps -r deploy ubuntu@<public-ip>:
 ```
 
+On Windows, run that in Git Bash. The `scp` that comes with Windows drops the
+execute permission of the scripts, and `sudo ./provision.sh` then ends with
+`command not found`. If you have already used it, run
+`chmod +x ~/deploy/*.sh` on the server.
+
+If a script ends with `env: 'bash\r': No such file or directory`, the files have
+Windows line endings. Git for Windows puts them into a checkout of v1.0.2 or
+older, and updating the checkout leaves some of them. To remove them, run
+`find ~/deploy -type f -exec sed -i 's/\r$//' {} +` on the server.
+
 Then on the server, with `VER` and `ARCH` set as in step 4, one command:
 
 ```bash
