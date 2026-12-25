@@ -287,6 +287,12 @@ exactly what that covers.
   nothing until the next reconnect. The client now asks the server again. In the
   same situation, a resubscribe that is refused for good no longer ends the new
   subscription with it.
+- JavaScript client: an `authorize()` call that fails only after its connection
+  has dropped no longer counts against the next one. `subscribe()` rejected
+  with that error although the client had restored the channel by then, and the
+  server went on sending messages that nobody received. The call now takes the
+  restored channel over, as `clients/js/README.md` says. After `close()` such a
+  failure no longer fires an `error` event.
 - JavaScript client with the `ws` package as `webSocket`: calling `close()`
   while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
   ended the whole Node process with an unhandled `error` event. The client
