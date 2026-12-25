@@ -299,6 +299,20 @@ func TestKeysUsage(t *testing.T) {
 	}
 }
 
+// TestKeysAddressWithInterface: --admin-addr of the server can name an interface,
+// such as [fe80::1%wg0]:6060, and the commands have to take the same address. The
+// context is over before the request can leave, so nothing is sent.
+func TestKeysAddressWithInterface(t *testing.T) {
+	t.Setenv("WIREFAN_ADMIN_TOKEN", "token")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var stderr bytes.Buffer
+	exit := keysCommand(ctx, []string{"list", "--admin-addr", "[fe80::1%wg0]:6060"}, io.Discard, &stderr)
+	if exit != 1 || !strings.Contains(stderr.String(), `"http://[fe80::1%25wg0]:6060/v1/keys": context canceled`) {
+		t.Errorf("list: exit %d, stderr %q, want the address accepted and the request canceled", exit, stderr.String())
+	}
+}
+
 // TestKeysAnswers gives the command answers a test server cannot be made to
 // give: keys out of order, names that would break the table or reach the
 // terminal as an escape sequence, and answers that are not the admin API's.

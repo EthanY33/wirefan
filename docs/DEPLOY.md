@@ -887,7 +887,9 @@ over a private network: change `--admin-addr` in the unit from
 that. Only peers on that network can then connect, but they reach
 `/v1/keys` (admin-token protected) and `/debug/pprof` as well, so treat
 the network as trusted. A `provision.sh` re-run rewrites the unit, so
-re-apply the change afterwards.
+re-apply the change afterwards. The commands of step 6 then need the new
+address too: `wirefan keys` as a flag, for example
+`--admin-addr=10.8.0.1:6060`, and the `curl` requests in their URL.
 
 That bind also makes wirefan's startup depend on the tunnel. If the
 tunnel address does not exist yet when wirefan starts, typically at
@@ -911,10 +913,11 @@ boot before wirefan stays up.
 
 An address that names its interface, such as `fe80::1%wg0`, needs two more
 things. Write the percent sign twice in the unit (`[fe80::1%%wg0]:6060`),
-because systemd reads `%w` as one of its own specifiers. And allow netlink
-sockets, which Go needs to look up the interface. The unit blocks them, so
-wirefan would exit with `bind: invalid argument` on every start. This goes
-into the same drop-in and adds to what the unit already allows:
+because systemd reads `%w` as one of its own specifiers. For `wirefan keys`
+write it once. And allow netlink sockets, which Go needs to look up the
+interface. The unit blocks them, so wirefan would exit with
+`bind: invalid argument` on every start. This goes into the same drop-in and
+adds to what the unit already allows:
 
 ```ini
 [Service]

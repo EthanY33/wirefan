@@ -197,7 +197,8 @@ func (c *adminClient) call(ctx context.Context, method, path string, body []byte
 	if token == "" {
 		return nil, fmt.Errorf("no admin token: WIREFAN_ADMIN_TOKEN is not set and there is none in %s; name the server's state directory with --state-dir", source)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.addr+path, bytes.NewReader(body))
+	// In a URL the percent sign before the name of an interface is written %25.
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+strings.ReplaceAll(c.addr, "%", "%25")+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
