@@ -1061,6 +1061,11 @@ What raising one costs:
   `--conn-publish-burst`. At 4096 that is about 100 KB for each connection, or
   200 KB for `--conn-publish-burst`. The
   buffer still takes no more than 1 MiB once 64 messages are waiting.
+- **`--max-channels-per-conn`.** Each channel that a connection joins and
+  nobody else is in also takes about 1 KB of memory. At 4096 that is about
+  4 MB for one connection, and close to 1 GB for the 200 connections that one
+  address may open. Choose a lower number, or lower `WIREFAN_IP_CAP`, if the
+  server does not have that much.
 - **`--max-channels-per-conn` above `--key-burst`.** A client that
   reconnects and rejoins all of its channels at once gets `RATE_LIMITED` for
   some of them. `@wirefan/client` tries those again; another client has to do
