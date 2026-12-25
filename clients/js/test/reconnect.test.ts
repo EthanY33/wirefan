@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   AckTimeoutError,
   AuthorizeTimeoutError,
@@ -6,6 +6,7 @@ import {
   WirefanClient,
   WirefanError,
   type ChannelEvent,
+  type EventTargetLike,
   type FetchLike,
   type Subscription,
   type WirefanState,
@@ -569,6 +570,21 @@ describe("reconnect", () => {
     c.close();
   });
 
+  it("counts attempts from the last connection, so a client that recovers never runs out", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const c = makeClient(h, { reconnect: { ...FAST, maxAttempts: 2 } });
+    const retries: unknown[] = [];
+    c.on("reconnecting", (r) => retries.push(r));
+    await c.connect();
+    for (let i = 1; i <= 4; i++) {
+      h.current.serverClose(1006, "blip");
+      await until(() => c.socketId === `SID${i}`, `connection ${i}`);
+    }
+    expect(retries).toEqual(Array(4).fill({ attempt: 1, delayMs: 1 }));
+    c.close();
+  });
+
   it("emits disconnected with willReconnect=false when reconnect is disabled", async () => {
     const h = new FakeWSHarness();
     h.onDial = (ws) => autoAccept(ws, "S");
@@ -925,6 +941,222 @@ describe("when the server refuses or revokes the key", () => {
     expect(h.sockets).toHaveLength(2);
     expect(asked).toEqual([]);
     expect(seen.filter(([name]) => name === "closed")).toEqual([["closed", { reason: "explicit" }]]);
+  });
+});
+
+// On fake timers, with the default backoff and no jitter. While every dial
+// fails they come at 0, 300, 900, 2100, 4500, 9300 and 18900 ms, and then every
+// 15 s.
+describe("when the network may be back", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  type Listener = Parameters<EventTargetLike["addEventListener"]>[1];
+
+  /** Stands in for `window`, and shows which listeners it holds. */
+  class FakeWindow implements EventTargetLike {
+    held: { type: string; listener: Listener }[] = [];
+
+    addEventListener(type: string, listener: Listener): void {
+      this.held.push({ type, listener });
+    }
+
+    removeEventListener(type: string, listener: Listener): void {
+      this.held = this.held.filter((l) => l.type !== type || l.listener !== listener);
+    }
+
+    fire(type: string, persisted = false): void {
+      for (const l of this.held) if (l.type === type) l.listener({ type, persisted });
+    }
+  }
+
+  /** A client that has just failed its seventh dial, so the next is 15 s away. */
+  async function waitingClient(reconnect = {}) {
+    const h = new FakeWSHarness();
+    h.onDial = (ws) => ws.serverClose(1006, "");
+    const win = new FakeWindow();
+    const c = makeClient(h, { reconnect, eventTarget: win });
+    const retries: unknown[] = [];
+    c.on("reconnecting", (r) => retries.push(r));
+    c.connect().catch(() => {});
+    await vi.advanceTimersByTimeAsync(18_900);
+    expect(h.sockets).toHaveLength(7);
+    expect(retries.splice(0).at(-1)).toEqual({ attempt: 7, delayMs: 15_000 });
+    return { h, win, c, retries };
+  }
+
+  it.each([
+    ["online", false],
+    ["visibilitychange", false],
+    ["pageshow", true],
+  ])("dials soon after %s, once, and starts the backoff over", async (type, persisted) => {
+    const { h, win, c, retries } = await waitingClient();
+    await vi.advanceTimersByTimeAsync(1_500);
+    win.fire(type, persisted);
+    win.fire(type, persisted);
+    expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
+    expect(vi.getTimerCount()).toBe(1); // in place of the old retry, not next to it
+    await vi.advanceTimersByTimeAsync(299);
+    expect(h.sockets).toHaveLength(7);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sockets).toHaveLength(8);
+    // That dial failed as well: the second step comes next, not the cap.
+    expect(retries.at(-1)).toEqual({ attempt: 2, delayMs: 600 });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.sockets).toHaveLength(9);
+    c.close();
+  });
+
+  it("keeps a second between the last dial and one that an event moves up", async () => {
+    const { h, win, c, retries } = await waitingClient();
+    win.fire("online");
+    await vi.advanceTimersByTimeAsync(400);
+    win.fire("online");
+    expect(retries).toEqual([{ attempt: 1, delayMs: 1_000 }]);
+    await vi.advanceTimersByTimeAsync(599);
+    expect(h.sockets).toHaveLength(7);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sockets).toHaveLength(8);
+    c.close();
+  });
+
+  it("leaves a retry in place that comes sooner anyway, and still starts the backoff over", async () => {
+    const { h, win, c, retries } = await waitingClient();
+    await vi.advanceTimersByTimeAsync(14_800);
+    win.fire("online");
+    expect(retries).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.sockets).toHaveLength(8);
+    expect(retries).toEqual([{ attempt: 2, delayMs: 600 }]);
+    c.close();
+  });
+
+  it.each([
+    ["ahead, as after a laptop slept", 3_600_000],
+    ["back", -3_600_000],
+  ])("is not thrown off by a wall clock that jumps an hour %s", async (_, jump) => {
+    const { win, c, retries } = await waitingClient();
+    await vi.advanceTimersByTimeAsync(1_500);
+    vi.setSystemTime(Date.now() + jump); // the timers do not notice
+    win.fire("online");
+    expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
+    c.close();
+  });
+
+  it("gives a client that had nearly given up all of its attempts again", async () => {
+    const { h, win, c } = await waitingClient({ maxAttempts: 8 });
+    const closed: string[] = [];
+    c.on("closed", (ev) => closed.push(ev.reason));
+    await vi.advanceTimersByTimeAsync(1_500);
+    win.fire("online");
+    // Eight dials from here: six within 18.9 s, as after a drop, and two more
+    // that wait 15 s each.
+    await vi.advanceTimersByTimeAsync(48_899);
+    expect(closed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(closed).toEqual(["exhausted"]);
+    expect(h.sockets).toHaveLength(7 + 8);
+    expect(win.held).toEqual([]);
+  });
+
+  it("ignores a page that gets hidden, and one that was not restored from the cache", async () => {
+    const { h, win, c, retries } = await waitingClient();
+    await vi.advanceTimersByTimeAsync(1_500);
+    vi.stubGlobal("document", { visibilityState: "hidden" });
+    win.fire("visibilitychange");
+    win.fire("pageshow", false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(retries).toEqual([]);
+    expect(h.sockets).toHaveLength(7);
+
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    win.fire("visibilitychange");
+    expect(retries).toEqual([{ attempt: 1, delayMs: 300 }]);
+    c.close();
+  });
+
+  it("does nothing while it is dialing or connected", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = null; // the first dial hangs until the test accepts it
+    const win = new FakeWindow();
+    const c = makeClient(h, { eventTarget: win });
+    const outcome = outcomeOf(c);
+    const seen = record(c);
+    const fireAll = async () => {
+      win.fire("online");
+      win.fire("visibilitychange");
+      win.fire("pageshow", true);
+      await vi.advanceTimersByTimeAsync(5_000);
+    };
+    await fireAll();
+    autoAccept(h.current, "SID0");
+    expect(await outcome).toBeNull();
+    await fireAll();
+    expect(h.sockets).toHaveLength(1);
+    expect(seen.map(([name]) => name)).toEqual(["connected"]);
+    // Nor did they use up a step of the next backoff.
+    h.current.serverClose(1006, "");
+    expect(seen.at(-1)).toEqual(["reconnecting", { attempt: 1, delayMs: 1 }]);
+    c.close();
+  });
+
+  it("stays closed when a listener calls close() on the reconnecting event it causes", async () => {
+    const { h, win, c } = await waitingClient();
+    await vi.advanceTimersByTimeAsync(1_500);
+    c.on("reconnecting", () => c.close());
+    win.fire("online");
+    expect(c.state).toBe("closed");
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.sockets).toHaveLength(7);
+  });
+
+  it("listens from connect() until the client ends", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const win = new FakeWindow();
+    const c = makeClient(h, { eventTarget: win });
+    expect(win.held).toEqual([]);
+    await c.connect();
+    expect(win.held.map((l) => l.type)).toEqual(["online", "visibilitychange", "pageshow"]);
+    h.current.serverClose(1006, "");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.socketId).toBe("SID1");
+    expect(win.held).toHaveLength(3);
+    c.close();
+    expect(win.held).toEqual([]);
+  });
+
+  it("leaves no listener behind when the app closes it before the first dial", async () => {
+    const win = new FakeWindow();
+    const c = makeClient(new FakeWSHarness(), { eventTarget: win });
+    c.on("state", (s) => s.state === "connecting" && c.close());
+    expect(await outcomeOf(c)).toBeInstanceOf(ConnectionClosedError);
+    expect(win.held).toEqual([]);
+  });
+
+  it("listens on globalThis where that is an event target, unless eventTarget is false", async () => {
+    expectTypeOf<Window>().toExtend<EventTargetLike>();
+    // Node's is none, so there the client listens to nothing.
+    expect(globalThis.addEventListener).toBeUndefined();
+    const win = new FakeWindow();
+    vi.stubGlobal("addEventListener", win.addEventListener.bind(win));
+    vi.stubGlobal("removeEventListener", win.removeEventListener.bind(win));
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const off = makeClient(h, { eventTarget: false });
+    await off.connect();
+    expect(win.held).toEqual([]);
+    const on = makeClient(h);
+    await on.connect();
+    expect(win.held).toHaveLength(3);
+    off.close();
+    on.close();
+    expect(win.held).toEqual([]);
   });
 });
 

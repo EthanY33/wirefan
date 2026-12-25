@@ -166,6 +166,13 @@ exactly what that covers.
 - The `401`, `429` and `503` refusals of `/v1/connect` now carry
   `Access-Control-Allow-Origin: *`, so that a page on another origin can read
   the reason too. They hold no secret, and no other reply has the header.
+- JavaScript client: in a browser, a client that is waiting to reconnect now
+  tries again within about a second when the network comes back, its tab
+  becomes visible again or the page returns from the back/forward cache.
+  Before, it always waited for its next retry, up to 19 s away. The attempts
+  are then counted from 1 again, also toward `maxAttempts`, and
+  `reconnecting` fires again with the shorter delay. The new option
+  `eventTarget` names the object to listen on, or turns this off with `false`.
 
 ### Fixed
 

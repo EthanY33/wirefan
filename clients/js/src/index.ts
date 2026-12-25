@@ -164,6 +164,14 @@ export type FetchLike = (
   init: { signal: AbortSignal; cache: "no-store" },
 ) => Promise<{ readonly status: number; text(): Promise<string> }>;
 
+/** The part of an event target the client uses. `window` fits. */
+export interface EventTargetLike {
+  addEventListener(type: string, listener: NetworkListener): void;
+  removeEventListener(type: string, listener: NetworkListener): void;
+}
+
+type NetworkListener = (ev: { readonly type: string; readonly persisted?: boolean }) => void;
+
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
 
@@ -193,7 +201,11 @@ export interface ReconnectOptions {
    * in [1 - jitter, 1 + jitter]. Default 0.25.
    */
   jitter?: number;
-  /** Give up (and close the client) after this many consecutive failed attempts. Default Infinity. */
+  /**
+   * Give up (and close the client) after this many consecutive failed attempts.
+   * A network event starts the count over (see `eventTarget` in
+   * WirefanClientOptions). Default Infinity.
+   */
   maxAttempts?: number;
 }
 
@@ -234,6 +246,13 @@ export interface WirefanClientOptions {
   fetch?: FetchLike | false;
   /** Reconnect tuning, or `false` to disable automatic reconnection. */
   reconnect?: ReconnectOptions | false;
+  /**
+   * Where the client hears that the network may be back, so that it can dial
+   * soon instead of waiting out a long retry delay: `online`,
+   * `visibilitychange` and `pageshow`. Defaults to globalThis where that is an
+   * event target, as it is in a browser and not in Node. `false` turns it off.
+   */
+  eventTarget?: EventTargetLike | false;
   /** How long to wait for a subscribe/unsubscribe ack. Default 10 000 ms. */
   ackTimeoutMs?: number;
   /**
@@ -289,10 +308,11 @@ export interface ClientEvents {
   /** The transport dropped. `willReconnect` says whether a retry is scheduled. */
   disconnected: { code?: number; reason?: string; willReconnect: boolean };
   /**
-   * A reconnect attempt is scheduled. `hint` is why the server refused the
-   * last dials, when it said so (see `fetch` in WirefanClientOptions):
-   * "ip-cap" for too many connections from this address, "draining" for a
-   * server that is shutting down.
+   * A reconnect attempt is scheduled. It fires again when a network event
+   * moves that attempt up (see `eventTarget` in WirefanClientOptions), with
+   * `attempt` back at 1. `hint` is why the server refused the last dials, when
+   * it said so (see `fetch` there): "ip-cap" for too many connections from this
+   * address, "draining" for a server that is shutting down.
    */
   reconnecting: { attempt: number; delayMs: number; hint?: "ip-cap" | "draining" };
   /**
@@ -435,6 +455,17 @@ const FINAL_CLOSE_REASONS = new Map<string, ClientEvents["closed"]["reason"]>([
   ["key revoked", "key-revoked"],
 ]);
 
+/** What a browser fires when the network may be back. All three reach `window`. */
+const NETWORK_EVENTS = ["online", "visibilitychange", "pageshow"];
+
+/** A network event never moves a dial to within this long of the last one. */
+const MIN_REDIAL_MS = 1_000;
+
+function globalEventTarget(): EventTargetLike | false {
+  const g = globalThis as Partial<EventTargetLike>;
+  return g.addEventListener && g.removeEventListener ? (g as EventTargetLike) : false;
+}
+
 function needsToken(channel: string): boolean {
   return channel.startsWith("private-") || channel.startsWith("presence-");
 }
@@ -478,6 +509,7 @@ export class WirefanClient {
   readonly #WS: WebSocketConstructor;
   readonly #fetch: FetchLike | false;
   readonly #reconnect: Required<ReconnectOptions> | false;
+  readonly #eventTarget: EventTargetLike | false;
   readonly #ackTimeoutMs: number;
   readonly #authorizeTimeoutMs: number;
   readonly #handshakeTimeoutMs: number;
@@ -501,6 +533,13 @@ export class WirefanClient {
   /** What the last answer said, until a dial gets through. */
   #hint: ClientEvents["reconnecting"]["hint"];
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * When that timer is due, and when the last dial started. Both are read
+   * from performance.now(), the clock timers run on: Date.now() moves on while
+   * a laptop sleeps, and would call a retry overdue that is still seconds away.
+   */
+  #retryAt = 0;
+  #dialedAt = 0;
   #handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Bumped on every `connected` frame. Async work that spans an await (the
@@ -537,6 +576,7 @@ export class WirefanClient {
       options.reconnect === false
         ? false
         : { ...DEFAULT_RECONNECT, ...(options.reconnect ?? {}) };
+    this.#eventTarget = options.eventTarget ?? globalEventTarget();
     this.#ackTimeoutMs = options.ackTimeoutMs ?? 10_000;
     this.#authorizeTimeoutMs = options.authorizeTimeoutMs ?? this.#ackTimeoutMs;
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000;
@@ -614,6 +654,11 @@ export class WirefanClient {
       this.#connectWaiters.push({ resolve, reject });
     });
     if (this.#state === "idle") {
+      if (this.#eventTarget) {
+        for (const type of NETWORK_EVENTS) {
+          this.#eventTarget.addEventListener(type, this.#onNetworkEvent);
+        }
+      }
       this.#setState("connecting");
       this.#dial();
     }
@@ -642,6 +687,11 @@ export class WirefanClient {
     }
     this.#clearHandshakeTimer();
     this.#dropQuestion();
+    if (this.#eventTarget) {
+      for (const type of NETWORK_EVENTS) {
+        this.#eventTarget.removeEventListener(type, this.#onNetworkEvent);
+      }
+    }
     const ws = this.#ws;
     this.#ws = null;
     if (ws) {
@@ -666,6 +716,7 @@ export class WirefanClient {
 
   #dial(): void {
     if (this.#closed) return; // by a listener for the "connecting" state
+    this.#dialedAt = performance.now();
     let ws: WebSocketLike;
     try {
       ws = new this.#WS(this.#url);
@@ -938,21 +989,51 @@ export class WirefanClient {
     }
 
     this.#attempt += 1;
-    const delayMs = this.#backoffDelay(this.#attempt);
     this.#setState("reconnecting");
     if (this.#closed) return;
+    this.#retryIn(this.#backoffDelay(this.#attempt));
+    if (this.#closed) return;
+    if (this.#failedDials >= 2) void this.#askWhy();
+  }
+
+  /** Dial after delayMs, in place of any retry already scheduled. */
+  #retryIn(delayMs: number): void {
+    if (this.#reconnectTimer !== null) clearTimeout(this.#reconnectTimer);
+    this.#retryAt = performance.now() + delayMs;
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = null;
+      this.#dial();
+    }, delayMs);
+    // Last, because a listener may call close(), which clears the timer.
     this.#emit("reconnecting", {
       attempt: this.#attempt,
       delayMs,
       ...(this.#hint ? { hint: this.#hint } : {}),
     });
-    if (this.#closed) return;
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      this.#dial();
-    }, delayMs);
-    if (this.#failedDials >= 2) void this.#askWhy();
   }
+
+  /**
+   * The network may be back, or somebody looks at the page again. Move a retry
+   * that is still far off up to the first backoff step. The backoff starts
+   * over either way, because a network that is not quite up yet fails the next
+   * dial too, and the one after it should not wait for the cap. The count
+   * toward maxAttempts starts over with it: the attempts that were left would
+   * otherwise go by within seconds, and the client would give up just as the
+   * network returns.
+   */
+  readonly #onNetworkEvent: NetworkListener = (ev) => {
+    if (this.#reconnectTimer === null) return; // connected, or dialing already
+    if (ev.type === "pageshow" && !ev.persisted) return;
+    // Without a document, as in a worker, there is nothing to hide.
+    if (ev.type === "visibilitychange" && globalThis.document?.visibilityState === "hidden") return;
+    this.#attempt = 1;
+    const now = performance.now();
+    const delayMs = Math.max(
+      this.#backoffDelay(this.#attempt),
+      Math.ceil(this.#dialedAt + MIN_REDIAL_MS - now),
+    );
+    if (now + delayMs < this.#retryAt) this.#retryIn(delayMs);
+  };
 
   /**
    * Ask the server why dials keep failing. It gives a plain GET for the
