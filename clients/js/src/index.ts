@@ -707,7 +707,8 @@ export class WirefanClient {
         new ConnectionClosedError("client is closed; create a new WirefanClient"),
       );
     }
-    if (this.#state === "connected") return Promise.resolve();
+    // Not #state, which is still "connected" while `disconnected` listeners run.
+    if (this.#socketId !== null) return Promise.resolve();
     const p = new Promise<void>((resolve, reject) => {
       this.#connectWaiters.push({ resolve, reject });
     });

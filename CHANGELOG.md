@@ -313,6 +313,10 @@ exactly what that covers.
 - JavaScript client: in a TypeScript app with `strict` on, the `webSocket`
   option now takes the browser's `WebSocket` and the class of the `ws`
   package. Both worked when the app ran, but did not compile.
+- JavaScript client: `connect()` called in a `disconnected` listener resolved
+  at once, although the client was offline. It now resolves when the client is
+  connected again. If the client closes before that it rejects, so catch the
+  error there, because Node exits on one that nothing handles.
 - JavaScript client with the `ws` package as `webSocket`: calling `close()`
   while a dial was still out, or a dial that reached `handshakeTimeoutMs`,
   ended the whole Node process with an unhandled `error` event. The client

@@ -578,6 +578,36 @@ describe("reconnect", () => {
     c.close();
   });
 
+  it("keeps connect() pending in a disconnected listener until the client is back", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const c = makeClient(h);
+    await c.connect();
+    await c.connect(); // resolves at once while the client is connected
+    const seen: unknown[] = [];
+    c.on("connected", (ev) => seen.push(ev.socketId));
+    c.on("disconnected", async () => {
+      await c.connect();
+      seen.push(`connect() resolved with ${c.socketId}`);
+      seen.push((await c.subscribe("demo")).active);
+    });
+    h.sockets[0]!.serverClose(1006, "blip");
+    await until(() => seen.length === 3, "connect() and subscribe()");
+    expect(seen).toEqual(["SID1", "connect() resolved with SID1", true]);
+    c.close();
+  });
+
+  it("rejects connect() in a disconnected listener when that drop ends the client", async () => {
+    const h = new FakeWSHarness();
+    h.onDial = (ws, i) => autoAccept(ws, `SID${i}`);
+    const c = makeClient(h, { reconnect: false });
+    await c.connect();
+    const outcome = new Promise((resolve) => c.on("disconnected", () => resolve(outcomeOf(c))));
+    h.sockets[0]!.serverClose(1006, "blip");
+    expect(await outcome).toBeInstanceOf(ConnectionClosedError);
+    expect(c.state).toBe("closed");
+  });
+
   it("reports reconnected=false on the first connection even when the first dial failed", async () => {
     const h = new FakeWSHarness();
     h.onDial = (ws, i) => {
