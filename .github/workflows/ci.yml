@@ -38,7 +38,7 @@ jobs:
       # On Windows -short leaves out the one test that takes 65 seconds, as
       # scripts/check.sh does. Linux runs it on both architectures.
       - run: go test -race ${{ runner.os == 'Windows' && '-short' || '' }} ./...
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@v10
         if: matrix.os == 'ubuntu-24.04'
         with:
           # golangci-lint refuses modules that target a newer Go than the one
